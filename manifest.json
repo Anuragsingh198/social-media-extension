@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Flow Bulk Generator",
+  "version": "3.0.0",
+  "description": "No-API-key studio for ChatGPT, Claude, ElevenLabs, and Google Flow with trusted cursor control and structured saving.",
+  "permissions": ["sidePanel", "storage", "downloads", "scripting", "activeTab", "debugger"],
+  "host_permissions": [
+    "https://labs.google/*",
+    "https://flow.google/*",
+    "https://flow.google.com/*",
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*",
+    "https://claude.ai/*",
+    "https://elevenlabs.io/*"
+  ],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Open Flow Bulk Generator" },
+  "side_panel": { "default_path": "panel.html" }
+}
