@@ -1,11 +1,39 @@
 // Local-only project file and FFmpeg companion. Node.js 20+.
 const http=require('node:http'), fs=require('node:fs/promises'), path=require('node:path'), os=require('node:os');
 const crypto=require('node:crypto'), {spawn}=require('node:child_process');
+const {createAccess}=require('./project-access');
+const {createDrive}=require('./drive-store');
 const root=path.resolve(process.env.FLOW_STUDIO_HOME || path.join(__dirname,'..','youtube-automation'));
 const port=Number(process.env.FLOW_STUDIO_PORT || 8765);
+const COMPANION_PROTOCOL='2';
 const defaults=path.join(__dirname,'defaults');
-const jobs=new Map();
-let token;
+const jobs=new Map(), jobTasks=new Map();
+const access=createAccess(root);
+const drive=createDrive(root,access), remoteLeases=new Map(), autoKeys=new Map(), dirty=new Set(), syncErrors=new Map();
+let autoRunning=false;
+const syncTimer=setInterval(async()=>{
+  if(autoRunning) return;autoRunning=true;
+  try {
+    for(const id of [...dirty]) {
+      const auth=autoKeys.get(id);
+      if(!auth || auth.until<Date.now()) {dirty.delete(id);autoKeys.delete(id);continue;}
+      if(access.active(id) || access.reservations.has(id)) continue;
+      let link;
+      try {link=await drive.linked(id);} catch(e) {syncErrors.set(id,e.message);continue;}
+      if(!link) {dirty.delete(id);continue;}
+      if(access.active(id) || access.reservations.has(id)) continue;
+      access.reservations.add(id);
+      try {
+        const slot=remoteLeases.get(id);
+        await drive.sync(id,auth.key,Boolean(slot));
+        if(slot) {await drive.release(slot);remoteLeases.delete(id);}
+        dirty.delete(id);syncErrors.delete(id);
+      } catch(e) {syncErrors.set(id,e.message);}
+      finally {access.reservations.delete(id);}
+    }
+  } finally {autoRunning=false;}
+},30000);syncTimer.unref();
+let token, deviceId;
 const json=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data));};
 const validId=s=>typeof s==='string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(s);
 function safeFile(relative) {
@@ -28,6 +56,18 @@ async function body(req,limit=256*1024*1024) {
   return Buffer.concat(parts);
 }
 async function readJson(req) {return JSON.parse((await body(req,4*1024*1024)).toString());}
+async function isolateLegacyMemory(id) {
+  const memory=path.join(root,'memory'), assets=path.join(root,'projects',id,'assets');
+  for(const [name,isHistory] of [['character-profiles.json',false],['generation-history.json',true]]) {
+    const file=path.join(memory,name);
+    const data=JSON.parse(await fs.readFile(file,'utf8'));
+    const entries=isHistory?(Array.isArray(data)?data.filter(item=>item.id===id):[]):data[id]?[data[id]]:[];
+    if(!entries.length) continue;
+    await atomic(path.join(assets,isHistory?'legacy-history.json':'legacy-character-profile.json'),JSON.stringify(entries,null,2));
+    if(isHistory) await atomic(file,JSON.stringify(data.filter(item=>item.id!==id),null,2));
+    else {delete data[id];await atomic(file,JSON.stringify(data,null,2));}
+  }
+}
 function run(cmd,args,cwd) {
   return new Promise((resolve,reject)=>{
     const child=spawn(cmd,args,{cwd,stdio:['ignore','pipe','pipe']});let out='',err='';
@@ -146,6 +186,9 @@ async function init() {
   const tokenFile=path.join(root,'config','companion-token');
   try {token=(await fs.readFile(tokenFile,'utf8')).trim();}
   catch(e) {if(e.code!=='ENOENT')throw e;token=crypto.randomBytes(32).toString('hex');await fs.writeFile(tokenFile,token,{mode:0o600,flag:'wx'});}
+  const deviceFile=path.join(root,'config','device-id');
+  try {deviceId=(await fs.readFile(deviceFile,'utf8')).trim();}
+  catch(e) {if(e.code!=='ENOENT')throw e;deviceId=crypto.randomBytes(8).toString('hex');await fs.writeFile(deviceFile,deviceId,{mode:0o600,flag:'wx'});}
   for(const name of ['story-generation.md','scene-generation.md']) {
     try {await fs.copyFile(path.join(defaults,name),path.join(root,'prompts',name),require('node:fs').constants.COPYFILE_EXCL);}
     catch(e) {if(e.code!=='EEXIST') throw e;}
@@ -158,7 +201,9 @@ async function init() {
     const origin=req.headers.origin;
     if(origin && !/^chrome-extension:\/\/[a-p]{32}$/.test(origin)) return json(res,403,{error:'Origin denied.'});
     if(origin) res.setHeader('Access-Control-Allow-Origin',origin);
-    res.setHeader('Access-Control-Allow-Headers','Content-Type, X-Flow-Token');
+    res.setHeader('X-Flow-Studio-Protocol',COMPANION_PROTOCOL);
+    res.setHeader('Access-Control-Expose-Headers','X-Flow-Studio-Protocol');
+    res.setHeader('Access-Control-Allow-Headers','Content-Type, X-Flow-Token, X-Project-Session, X-Project-Lease');
     res.setHeader('Access-Control-Allow-Methods','GET, HEAD, PUT, POST, OPTIONS');
     res.setHeader('Vary','Origin');
     if(req.method==='OPTIONS') {res.writeHead(204);return res.end();}
@@ -167,6 +212,147 @@ async function init() {
       return json(res,401,{error:'Invalid companion token.'});
     try {
       const url=new URL(req.url,'http://127.0.0.1');
+      const session=String(req.headers['x-project-session'] || ''), lease=String(req.headers['x-project-lease'] || '');
+      const projectAccess=async(id,write=false)=>{
+        if(!validId(id)) throw Object.assign(new Error('Invalid project.'),{status:400});
+        const key=await access.authorize(id,session);
+        if(write) {
+          access.checkWrite(id,lease);
+          if(key) {autoKeys.set(id,{key,until:Date.now()+12*3600000});dirty.add(id);}
+        }
+        return key;
+      };
+      const reserve=id=>{
+        if(access.active(id) || access.reservations.has(id)) throw Object.assign(new Error('Project is busy.'),{status:409});
+        access.reservations.add(id);
+      };
+      if(url.pathname.startsWith('/v1/drive/') && req.method==='POST') {
+        const data=await readJson(req);
+        if(url.pathname==='/v1/drive/status') {
+          const status=await drive.status();
+          if(data.id) {
+            await projectAccess(data.id);
+            Object.assign(status,{link:await drive.linked(data.id),syncError:syncErrors.get(data.id) || null});
+          }
+          return json(res,200,status);
+        }
+        if(url.pathname==='/v1/drive/authorize') return json(res,200,await drive.authorize());
+        if(url.pathname==='/v1/drive/restore') {
+          const result=await drive.restore(data.folder,data.password);
+          return json(res,200,{...result,...await access.unlock(result.id,data.password)});
+        }
+        const id=data.id,key=await projectAccess(id);
+        if(!key) throw Object.assign(new Error('Protect and unlock this project first.'),{status:403});
+        if(url.pathname==='/v1/drive/recover-lock') {
+          if(data.confirm!==id) throw new Error('Confirm the project ID after stopping all other devices.');
+          if(remoteLeases.has(id)) throw new Error('This companion owns the lock. Use Sync now.');
+          reserve(id);
+          try {
+            const link=await drive.linked(id);if(!link) throw new Error('Project is not linked.');
+            return json(res,200,await drive.recoverLock(link.folder));
+          } finally {access.reservations.delete(id);}
+        }
+        if(url.pathname==='/v1/drive/link' || url.pathname==='/v1/drive/sync') {
+          reserve(id);
+          try {
+            if(url.pathname.endsWith('/link')) {
+              const result=await drive.link(id,key,await access.record(id));
+              autoKeys.set(id,{key,until:Date.now()+12*3600000});dirty.delete(id);return json(res,200,result);
+            }
+            const held=remoteLeases.get(id);
+            const result=await drive.sync(id,key,Boolean(held));
+            if(held) {await drive.release(held);remoteLeases.delete(id);}
+            dirty.delete(id);syncErrors.delete(id);
+            return json(res,200,result);
+          } finally {access.reservations.delete(id);}
+        }
+        return json(res,404,{error:'Unknown Drive action.'});
+      }
+      if(url.pathname.startsWith('/v1/access/') && req.method==='POST') {
+        const data=await readJson(req), id=data.id;
+        if(!validId(id)) throw new Error('Invalid project ID.');
+        if(url.pathname==='/v1/access/status') {
+          const protectedProject=Boolean(await access.record(id));
+          let authorized=!protectedProject;try{await access.authorize(id,session);authorized=true;}catch{}
+          return json(res,200,{protected:protectedProject,authorized});
+        }
+        if(url.pathname==='/v1/access/create' || url.pathname==='/v1/access/protect') {
+          if(url.pathname.endsWith('/protect')) access.checkWrite(id,lease);
+          const result=await access.create(id,data.password,url.pathname.endsWith('/protect'));
+          if(url.pathname.endsWith('/protect')) {
+            try {await isolateLegacyMemory(id);}
+            catch(e) {result.warning='Legacy shared memory could not be isolated: '+e.message;}
+          }
+          return json(res,200,result);
+        }
+        if(url.pathname==='/v1/access/unlock') return json(res,200,await access.unlock(id,data.password));
+        const key=await projectAccess(id);
+        if(url.pathname==='/v1/access/lock') {
+          if(access.active(id) || access.reservations.has(id)) throw Object.assign(new Error('Pause the running project before locking it.'),{status:409});
+          access.lock(id,session);return json(res,200,{ok:true});
+        }
+        if(url.pathname==='/v1/access/lease') {
+          reserve(id);let slot;
+          try {
+            const link=await drive.linked(id);
+            if(link) {
+              if(!key) throw new Error('Unlock the Drive-linked project first.');
+              if(remoteLeases.has(id)) throw new Error('A previous Drive sync needs attention. Use Sync now first.');
+              try {slot=await drive.acquire(link.folder,'Story Studio '+deviceId);}
+              catch(e) {
+                if(!data.allowOffline || !(e instanceof TypeError || e.status>=500)) throw e;
+              }
+              if(slot) {
+                await drive.refresh(id,key);
+                remoteLeases.set(id,slot);
+              } else {
+                autoKeys.set(id,{key,until:Date.now()+12*3600000});dirty.add(id);
+              }
+            }
+            access.reservations.delete(id);
+            return json(res,200,{lease:access.acquire(id,'Story Studio '+deviceId),offline:Boolean(link && !slot)});
+          } catch(e) {
+            if(slot) await drive.release(slot).catch(()=>{});
+            throw e;
+          } finally {access.reservations.delete(id);}
+        }
+        if(url.pathname==='/v1/access/renew') {
+          access.renew(id,lease);
+          const active=access.active(id),slot=remoteLeases.get(id),link=slot?await drive.linked(id):null;
+          const pauseRequested=Boolean(active?.pauseRequested || (slot && link && await drive.pauseRequested(link.folder,slot)));
+          return json(res,200,{ok:true,pauseRequested});
+        }
+        if(url.pathname==='/v1/access/keepalive') {
+          access.renew(id,lease);return json(res,200,{ok:true});
+        }
+        if(url.pathname==='/v1/access/release') {
+          access.beginRelease(id,lease);
+          if(access.reservations.has(id)) throw Object.assign(new Error('Project sync is already in progress.'),{status:409});
+          access.reservations.add(id);
+          const slot=remoteLeases.get(id);
+          try {
+            // Rendering may outlive a paused panel. Finish it before publishing or unlocking.
+            await Promise.all([...jobs.values()].filter(j=>j.project===id && j.status==='running').map(j=>jobTasks.get(j.id)));
+            if(slot) {
+              await drive.sync(id,key,true);await drive.release(slot);remoteLeases.delete(id);dirty.delete(id);syncErrors.delete(id);
+            }
+          } catch(e) {if(key) {autoKeys.set(id,{key,until:Date.now()+12*3600000});dirty.add(id);}syncErrors.set(id,e.message);throw e;}
+          finally {access.release(id,lease);access.reservations.delete(id);}
+          return json(res,200,{ok:true});
+        }
+        if(url.pathname==='/v1/access/monitor') {
+          const active=access.active(id);
+          if(active) return json(res,200,{active:true,owner:active.owner,expires:active.expires,remote:false});
+          const link=await drive.linked(id),lock=link?await drive.lockStatus(link.folder):null;
+          return json(res,200,{active:Boolean(lock),owner:lock?.owner || null,remote:Boolean(lock),since:lock?.at || null});
+        }
+        if(url.pathname==='/v1/access/pause') {
+          const active=access.active(id);
+          if(active) {active.pauseRequested=true;return json(res,200,{requested:true,owner:active.owner});}
+          const link=await drive.linked(id);
+          return json(res,200,link?await drive.requestPause(link.folder):{requested:false});
+        }
+      }
       if(url.pathname==='/v1/health' && req.method==='GET') {
         let ffmpeg=true;try{await run('ffmpeg',['-version'],root);await run('ffprobe',['-version'],root);}catch{ffmpeg=false;}
         return json(res,200,{ok:true,ffmpeg,elevenLabsApi:Boolean(process.env.ELEVENLABS_API_KEY),claudeApi:Boolean(process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_MODEL)});
@@ -177,13 +363,18 @@ async function init() {
       }
       if(url.pathname==='/v1/list' && req.method==='GET') {
         const prefix=url.searchParams.get('prefix'),out=[];
+        const project=/^projects\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,79})(?:\/|$)/.exec(prefix || '');
+        if(project) await projectAccess(project[1]);
+        if((prefix || '').startsWith('config')) throw new Error('Protected directory.');
         const dir=/^projects\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(prefix || '') ?
           path.join(root,...prefix.split('/')) : safeFile(prefix);
         await listDir(dir,prefix,out);return json(res,200,out);
       }
       if(url.pathname.startsWith('/v1/file/')) {
         const relative=decodeURIComponent(url.pathname.slice(9)), file=safeFile(relative);
-        if(relative.endsWith('companion-token')) throw new Error('Protected file.');
+        if(relative.startsWith('config/')) throw new Error('Protected file.');
+        const project=/^projects\/([^/]+)\//.exec(relative);
+        if(project) await projectAccess(project[1],req.method==='PUT');
         if(req.method==='PUT') {
           const data=await body(req);await atomic(file,data);
           return json(res,200,{size:data.length,sha256:crypto.createHash('sha256').update(data).digest('hex')});
@@ -196,6 +387,7 @@ async function init() {
       }
       if(url.pathname==='/v1/import-download' && req.method==='POST') {
         const {project,base,source}=await readJson(req);
+        await projectAccess(project,true);
         if(!validId(project) || !validId(base) || typeof source!=='string' || !path.isAbsolute(source))
           throw new Error('Invalid download import.');
         const downloads=await fs.realpath(path.join(os.homedir(),'Downloads'));
@@ -216,6 +408,7 @@ async function init() {
       }
       if(url.pathname==='/v1/normalize-audio' && req.method==='POST') {
         const {project,file}=await readJson(req);
+        await projectAccess(project,true);
         if(!validId(project) || typeof file!=='string' || !/^audio\/[a-zA-Z0-9_-]+\.(mp3|wav|m4a|ogg|webm)$/i.test(file))
           throw new Error('Invalid audio file.');
         const input=safeFile('projects/'+project+'/'+file);
@@ -230,11 +423,13 @@ async function init() {
       }
       if(url.pathname==='/v1/probe' && req.method==='POST') {
         const {project,file}=await readJson(req);
+        await projectAccess(project);
         if(!validId(project)) throw new Error('Invalid project.');
         return json(res,200,await probe(safeFile('projects/'+project+'/'+file)));
       }
       if(url.pathname==='/v1/claude' && req.method==='POST') {
         const data=await readJson(req);
+        await projectAccess(data.project,true);
         if(!process.env.ANTHROPIC_API_KEY || !process.env.ANTHROPIC_MODEL) throw new Error('Configure ANTHROPIC_API_KEY and ANTHROPIC_MODEL.');
         if(typeof data.prompt!=='string' || !data.prompt.length) throw new Error('Invalid prompt.');
         const response=await fetch('https://api.anthropic.com/v1/messages',{
@@ -251,6 +446,7 @@ async function init() {
       }
       if(url.pathname==='/v1/tts' && req.method==='POST') {
         const data=await readJson(req), key=process.env.ELEVENLABS_API_KEY;
+        await projectAccess(data.project,true);
         if(!key) throw new Error('Set ELEVENLABS_API_KEY and restart the companion.');
         if(!/^[a-zA-Z0-9]{1,80}$/.test(data.voiceId) || typeof data.text!=='string' || !data.text.length || data.text.length>5000)
           throw new Error('Invalid voice or text.');
@@ -268,18 +464,24 @@ async function init() {
       }
       if(url.pathname==='/v1/render' && req.method==='POST') {
         const spec=await readJson(req);
+        await projectAccess(spec.project,true);
         if(!validId(spec.project)) throw new Error('Invalid project.');
         const job={id:crypto.randomBytes(8).toString('hex'),project:spec.project,status:'running',progress:0};
         jobs.set(job.id,job);
-        renderProject(spec.project,spec,job).then(result=>Object.assign(job,{status:'complete',result}))
-          .catch(e=>Object.assign(job,{status:'failed',error:e.message}));
+        const task=renderProject(spec.project,spec,job).then(async result=>{
+          await atomic(safeFile('projects/'+spec.project+'/assets/render-receipt.json'),JSON.stringify({job:job.id,result}));
+          return Object.assign(job,{status:'complete',result});
+        })
+          .catch(e=>Object.assign(job,{status:'failed',error:e.message})).finally(()=>jobTasks.delete(job.id));
+        jobTasks.set(job.id,task);
         return json(res,202,job);
       }
       if(url.pathname.startsWith('/v1/jobs/') && req.method==='GET') {
-        const job=jobs.get(url.pathname.slice(9));return json(res,job?200:404,job || {error:'Unknown job.'});
+        const job=jobs.get(url.pathname.slice(9));if(job) await projectAccess(job.project);
+        return json(res,job?200:404,job || {error:'Unknown job.'});
       }
       return json(res,404,{error:'Not found.'});
-    } catch(e) {return json(res,e.code==='ENOENT'?404:400,{error:e.message});}
+    } catch(e) {return json(res,e.status || (e.code==='ENOENT'?404:400),{error:e.message});}
   });
   server.listen(port,'127.0.0.1',()=>console.log('Flow companion listening on 127.0.0.1:'+port+'\nStorage: '+root+'\nPairing token: '+token));
 }

@@ -1,10 +1,33 @@
 // Authenticated local companion connection. No credentials are sent to websites.
 globalThis.Companion = (() => {
   const base='http://127.0.0.1:8765';
+  const panelLeases=new Map();
+  const isPanel=typeof document!=='undefined';
+  async function sessionData() {
+    return chrome.storage.session.get(['projectAccessSessions','projectLeases']);
+  }
+  async function setEntry(key,id,value) {
+    const data=await chrome.storage.session.get(key), map=data[key] || {};
+    if(value) map[id]=value;else delete map[id];
+    await chrome.storage.session.set({[key]:map});
+  }
   async function request(route,options={}) {
     const {companionToken}=await chrome.storage.local.get('companionToken');
     if(!companionToken) throw new Error('Enter the local companion pairing token in Story Studio.');
-    const response=await fetch(base+route,{...options,headers:{...options.headers,'X-Flow-Token':companionToken}});
+    const url=new URL(route,base), relative=decodeURIComponent(url.pathname), prefix=url.searchParams.get('prefix') || '';
+    let project=options.project || /^\/v1\/file\/projects\/([^/]+)\//.exec(relative)?.[1] || /^projects\/([^/]+)(?:\/|$)/.exec(prefix)?.[1];
+    if(!project && options.body && typeof options.body==='string') {
+      try {const data=JSON.parse(options.body);project=data.project || (/^\/v1\/(access|drive)\//.test(relative)?data.id:null);} catch {}
+    }
+    const {project:ignored,...fetchOptions}=options;
+    const {projectAccessSessions={},projectLeases={}}=await sessionData();
+    // Each panel sends only its own lease. The worker uses the shared copy to save Flow outputs.
+    const projectLease=isPanel?panelLeases.get(project):projectLeases[project];
+    const response=await fetch(base+route,{...fetchOptions,headers:{...options.headers,'X-Flow-Token':companionToken,
+      ...(projectAccessSessions[project]?{'X-Project-Session':projectAccessSessions[project]}:{}),
+      ...(projectLease?{'X-Project-Lease':projectLease}:{})}});
+    if(response.headers.get('X-Flow-Studio-Protocol')!=='2')
+      throw new Error('The running companion is outdated. Stop it with Ctrl+C, start node companion/server.js again, then reconnect.');
     if(!response.ok) {
       let detail={};try {detail=await response.json();} catch {}
       const e=new Error(detail.error || 'Companion request failed ('+response.status+').');
@@ -25,7 +48,15 @@ globalThis.Companion = (() => {
   async function exists(relative) {
     try {await request(file(relative),{method:'HEAD'});return true;} catch(e){if(e.status===404)return false;throw e;}
   }
+  async function setLease(id,token) {
+    if(token) {panelLeases.set(id,token);await setEntry('projectLeases',id,token);return;}
+    const previous=panelLeases.get(id);panelLeases.delete(id);
+    const {projectLeases={}}=await chrome.storage.session.get('projectLeases');
+    if(previous && projectLeases[id]===previous) await setEntry('projectLeases',id,null);
+  }
   return {request,json,post,put,exists,
+    setSession:(id,token)=>setEntry('projectAccessSessions',id,token),
+    setLease,
     get:async relative=>(await request(file(relative))).blob(),
     text:async relative=>(await request(file(relative))).text(),
     write:async(relative,text,type='text/plain')=>put(relative,new Blob([text],{type})),

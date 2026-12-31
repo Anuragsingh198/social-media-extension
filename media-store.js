@@ -25,6 +25,7 @@ globalThis.FlowMediaStore = (() => {
       ...asset, key: JSON.stringify([asset.project, asset.kind, asset.index])
     })),
     list: (project) => transact('readonly', (s) => s.index('project').getAll(project)),
+    remove: (project,kind,index) => transact('readwrite',s=>s.delete(JSON.stringify([project,kind,index]))),
     removeKind: async (project, kind) => {
       const assets = await transact('readonly', (s) => s.index('project').getAll(project));
       await Promise.all(assets.filter(a=>a.kind===kind).map(a => transact('readwrite', (s) => s.delete(a.key))));

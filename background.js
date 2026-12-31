@@ -1,5 +1,29 @@
 importScripts('media-store.js','companion-client.js','download-matching.js');
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+// The side panel can be throttled while a generation tab is active.
+// Alarms wake the service worker independently of the panel's timers.
+const leaseAlarm='story-studio-lease-keepalive';
+const leasePorts=new Map();
+chrome.runtime.onConnect.addListener(port=>{
+  if(port.name!=='story-studio-lease') return;
+  port.onMessage.addListener(message=>{
+    if(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(message?.id || '')) leasePorts.set(port,message.id);
+  });
+  port.onDisconnect.addListener(()=>leasePorts.delete(port));
+});
+async function ensureLeaseAlarm() {
+  if(!await chrome.alarms.get(leaseAlarm)) await chrome.alarms.create(leaseAlarm,{periodInMinutes:1});
+}
+ensureLeaseAlarm().catch(()=>{});
+chrome.runtime.onStartup.addListener(()=>ensureLeaseAlarm().catch(()=>{}));
+chrome.alarms.onAlarm.addListener(alarm=>{
+  if(alarm.name!==leaseAlarm) return;
+  (async()=>{
+    const ids=[...new Set(leasePorts.values())];
+    await Promise.all(ids.map(id=>
+      Companion.post('/v1/access/keepalive',{id}).catch(()=>{})));
+  })().catch(()=>{});
+});
 
 async function trustedClick(tabId, x, y) {
   const target = { tabId };
@@ -107,6 +131,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     })();
     return true;
   }
+  if(msg.type==='recoverStagedAsset') {
+    (async()=>{
+      try {
+        if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(msg.projectId || '') ||
+          !/^(images|videos)\/[a-zA-Z0-9_-]+$/.test(msg.outputPath || '')) throw new Error('Invalid recovery target.');
+        const project='recovery:'+msg.projectId;
+        const assets=await FlowMediaStore.list(project);
+        const asset=assets.find(a=>a.index===msg.outputPath && a.kind===msg.kind);
+        if(!asset) return sendResponse({ok:true,recovered:false});
+        await Companion.put(asset.localPath,asset.blob);
+        await FlowMediaStore.remove(project,asset.kind,asset.index);
+        sendResponse({ok:true,recovered:true,localPath:asset.localPath});
+      } catch(e) {sendResponse({ok:false,error:e.message});}
+    })();
+    return true;
+  }
   if (msg.type === 'storeAsset') {
     (async () => {
       try {
@@ -120,7 +160,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             (blob.type.includes('jpeg')?'jpg':blob.type.includes('webp')?'webp':'png') :
             (blob.type.includes('webm')?'webm':blob.type.includes('quicktime')?'mov':'mp4');
           localPath='projects/'+id+'/'+msg.outputPath+'.'+ext;
+          // Keep the generated output locally if the companion rejects or cannot complete the upload.
+          await FlowMediaStore.put({project:'recovery:'+id,kind:msg.kind,index:msg.outputPath,localPath,blob}).catch(()=>{});
           await Companion.put(localPath,blob);
+          await FlowMediaStore.remove('recovery:'+id,msg.kind,msg.outputPath).catch(()=>{});
         }
         await FlowMediaStore.put({ project: msg.project, kind: msg.kind, index: msg.index, text: msg.text, sceneNumber: msg.sceneNumber, localPath, blob });
         sendResponse({ ok: true, localPath });

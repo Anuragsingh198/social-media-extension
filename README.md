@@ -40,7 +40,43 @@ If a request was interrupted after submission and no output can be recovered, th
 
 Optional music and a start sound effect can be uploaded under **Optional audio assets**. Only use assets you have permission to use. Music volume is capped at 0.3. Saved character/style references can be reused through the settings checkbox.
 
+## Project access across Chrome profiles
+
+To create a password for an existing project, select it under **Saved project**, enter a password of at least 12 characters, and click **Set password for selected project**. This action appears for projects without a password. If the project is already protected, enter its password and click **Unlock selected project**. For a new project, select **New project**, enter its title, story description and password, then click **Create project**. The eye button shows or hides the password while you type. Save the password securely yourself. It cannot be displayed or recovered after submission.
+
+Create a project with a password of at least 12 characters. The companion generates a unique project ID and stores the password verifier separately from the project files. Select the project in another Chrome profile, pair that profile with the same running companion, then enter the project password and click **Unlock selected project**. Use **Run / resume project** to continue from saved checkpoints. Sign in to the authorized Claude, ElevenLabs and Flow accounts in that profile as needed. Browser sessions and account credentials are never copied by the companion. Follow each service's usage policies.
+
+All profiles paired to the same companion use the same storage directory. Set `FLOW_STUDIO_HOME` to a dedicated local directory if you want storage outside the repository. Existing projects can be protected with **Protect selected project**. Legacy projects remain accessible to paired profiles until protected. Project prompts and character profiles are saved with the project. Passwords are hashed using scrypt with a random salt; unlocked sessions are held in companion memory and expire after 12 hours or a restart. Local project files are readable by users with filesystem access. Protect the directory using OS permissions and disk encryption. Keep the pairing token private.
+
+## Optional Google Drive backup and device switching
+
+Drive is optional for same-device profile switching. For cloud sync, create a Google Cloud **Desktop app** OAuth client with the Drive API enabled. Set these environment variables in the terminal that starts the companion.
+
+~~~sh
+export GOOGLE_DRIVE_CLIENT_ID='your-desktop-client-id'
+export GOOGLE_DRIVE_CLIENT_SECRET='your-desktop-client-secret'
+export FLOW_STUDIO_VAULT_KEY='a-stable-random-secret-of-at-least-32-characters'
+node companion/server.js
+~~~
+
+Generate a vault key with `openssl rand -base64 32` and store it securely. Keep it stable on that device. The companion encrypts its OAuth refresh token with this key. Never commit credentials or the vault key. The default Google scope is `drive.file`. For access to folders created by another authorized user, this scope may be insufficient. If your organization permits broader access, set `GOOGLE_DRIVE_SCOPE=full` before connecting and explicitly consent to the full Drive scope. Changing scope requires reconnecting. Use the same OAuth application on participating devices, and ensure each Google account has access to the shared folder. Full Drive access is broad and may require Google verification for distributed applications.
+
+1. Reload the extension and restart the companion after updating code or environment variables. Open **Google Drive and project sharing**, click **Connect Google Drive**, and complete Google consent.
+2. Select and unlock a protected project, then click **Create Drive folder and back up**. The folder contains encrypted content-addressed files and snapshot manifests. Project IDs and file sizes remain visible in Drive metadata. Use **Open project folder** to manage Google Drive sharing. Share the project password separately with authorized users.
+3. On another device, configure and connect Drive, enter the folder ID and project password, then click **Restore project to this device**. Restore refuses to overwrite an existing local project. Select the restored project and resume.
+4. During a linked run, the companion holds a Drive lock and syncs on release. Local edits made through the extension are also synced periodically when idle while the companion retains an unlocked key. **Sync now** retries explicitly. The next run pulls a newer remote snapshot if the local copy is unchanged. If both copies changed, sync stops with a conflict; retain both copies and restore the remote version into a separate storage directory for manual reconciliation.
+
+Use **Check execution** and **Request pause** to monitor or request a pause from an authorized session. Pause takes effect at the next operation boundary. A running render finishes before the companion releases its lock. After a crash, use **Recover abandoned Drive lock** only after confirming all other devices have stopped. Retrying an uncertain generation may consume credits.
+
+**Allow offline runs** permits a linked project to continue from the local checkpoint when Drive is unreachable. Offline runs cannot verify remote locks or prevent duplicate work on other devices. Coordinate with other users first. The companion retries sync when connectivity returns and it still has the unlocked key. After restarting, unlock and use **Sync now** if necessary. Conflicting changes are never automatically merged.
+
+Drive snapshots are retained for recovery and can grow over time. Individual files larger than 256 MiB are currently rejected. Keep independent backups of the password and project data. The project password cannot be recovered from its verifier. Drive OAuth and multi-device behavior require a live Google account to verify in your environment.
+
+Setup references include [Google desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app), [Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth), and [Drive file uploads](https://developers.google.com/workspace/drive/api/guides/manage-uploads).
+
 ## Development
+
+The extension checks the companion protocol on every connection. If it reports an outdated companion, stop the existing `node companion/server.js` process with Ctrl+C in its terminal, start it again with the same environment variables, and reload the extension at `chrome://extensions`. Reloading Chrome alone does not restart Node.js. Pause the project before restarting the companion.
 
 Run `node --test tests/*.test.js` for the dynamic-plan and local companion integration tests. The companion test uses a temporary loopback port and directory. Full browser automation and FFmpeg rendering require the corresponding services and tools on the host.
 

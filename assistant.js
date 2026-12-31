@@ -1,6 +1,6 @@
 (() => {
-  if (window.__flowStudioAssistantVersion === 'version-guard-10') return;
-  window.__flowStudioAssistantVersion = 'version-guard-10';
+  if (window.__flowStudioAssistantVersion === 'version-guard-11') return;
+  window.__flowStudioAssistantVersion = 'version-guard-11';
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let stopRequested = false;
@@ -137,14 +137,33 @@
     el.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
+  function claudeResponseRoot() {
+    const primary='.font-claude-message, [data-testid="assistant-message"], [data-message-author-role="assistant"], main .prose';
+    const candidates=selector=>[...document.querySelectorAll(selector)].filter(el=>
+      !el.closest('[data-message-author-role="user"], .font-user-message') && (el.textContent || '').trim());
+    const nodes=candidates(primary);
+    return nodes[nodes.length-1] || candidates('[data-is-streaming], article').at(-1) || null;
+  }
+  function claudeResponseText() {
+    const root=claudeResponseRoot();if(!root) return '';
+    const blocks=[...root.querySelectorAll('pre code, pre')].filter(el=>!el.querySelector('code'));
+    const json=blocks.map(el=>(el.textContent || '').trim()).find(s=>s.startsWith('{') && s.includes('"scenes"'));
+    return json || (root.innerText || root.textContent || '').trim();
+  }
+  function completePlanJson(text) {
+    try {
+      const raw=text.trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'');
+      const parsed=JSON.parse(raw);
+      return Array.isArray(parsed.scenes) || Array.isArray(parsed.chunks);
+    } catch {return false;}
+  }
   function getLastAssistantText(site) {
     if (site === 'chatgpt') {
       const nodes = [...document.querySelectorAll('[data-message-author-role="assistant"]')];
       return nodes.length ? nodes[nodes.length - 1].innerText.trim() : '';
     }
     if (site === 'claude') {
-      const nodes = [...document.querySelectorAll('.font-claude-message, [data-is-streaming], main .prose, article')];
-      return nodes.length ? nodes[nodes.length - 1].innerText.trim() : '';
+      return claudeResponseText();
     }
     return '';
   }
@@ -204,7 +223,7 @@
       let lastText = beforeText;
       let stableAt = 0;
 
-      while (Date.now() - start < 240000) {
+      while (Date.now() - start < 600000) {
         if (stopRequested) { report('Stopped.', { finished: true }); return {ok:false,error:'Stopped'}; }
         await sleep(1500);
         const nowText = getLastAssistantText(site);
@@ -215,7 +234,8 @@
           if (nowText !== lastText) {
             lastText = nowText;
             stableAt = Date.now();
-          } else if (!busy && Date.now() - stableAt >= 3500) {
+          } else if ((!busy && Date.now() - stableAt >= 3500) ||
+            (site==='claude' && ['scenes','visuals'].includes(task) && completePlanJson(nowText) && Date.now()-stableAt>=10000)) {
             const resultText=(task==='script' || task==='story') ? (getLastMarkdown(site) || nowText) : nowText;
             report(`Captured ${site} response for ${task}.`, { finished: true });
             if(['story','scenes','visuals'].includes(task)) {
@@ -512,6 +532,9 @@
   }
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if(msg.type==='studioReadClaudeResponse') {
+      sendResponse({ok:true,text:claudeResponseText(),streaming:isStreaming('claude')});return true;
+    }
     if (msg.type === 'studioRunText') {
       runTextTask(msg.site, msg.prompt, msg.task, msg.projectId).then(sendResponse);
       return true;

@@ -72,6 +72,11 @@
     align-items: center;
   }
   .row { display: flex; gap: 6px; align-items: center; }
+  .password-field { display: flex; gap: 6px; align-items: center; }
+  .password-field input { flex: 1; min-width: 0; width: 100%; }
+  .password-field button { flex: 0 0 36px; display: grid; place-items: center; padding: 6px; }
+  .password-field svg { width: 19px; height: 19px; stroke: currentColor; fill: none; stroke-width: 1.7; }
+  .password-field button:not([aria-pressed="true"]) .eye-slash { display: none; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   button {
     border: 1px solid var(--border);
@@ -94,7 +99,7 @@
   .pick-btn { flex: 1; display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
   .dot.ok { background: var(--ok); }
-  textarea, input[type=text], input[type=number], select {
+  textarea, input[type=text], input[type=password], input[type=number], select {
     width: 100%;
     background: #0d0f15;
     border: 1px solid var(--border);
@@ -234,6 +239,15 @@
       <input type="text" id="studioTitle" placeholder="My story">
       <label for="projectSelect" style="margin-top:6px;">Saved project</label>
       <select id="projectSelect"><option value="">New project</option></select>
+      <label for="projectPassword" id="projectPasswordLabel">New project password</label>
+      <div class="password-field">
+        <input type="password" id="projectPassword" autocomplete="new-password" placeholder="At least 12 characters">
+        <button type="button" class="toggle-password" data-for="projectPassword" aria-label="Show project password" aria-pressed="false" title="Show password">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="eye-slash" d="m3 3 18 18"/></svg>
+        </button>
+      </div>
+      <div class="row"><button id="btnCreateProject">Create project</button><button id="btnUnlockProject" hidden>Unlock selected project</button><button id="btnProtectProject" hidden>Set password for selected project</button><button id="btnLockProject" hidden>Lock project</button></div>
+      <div class="hint" id="accessStatus">Select an existing project to set its password, or create a new project.</div>
       <label for="studioIdea" style="margin-top:6px;">Story description</label>
       <textarea id="studioIdea" placeholder="Topic, language, tone, audience and desired length"></textarea>
       <div class="grid2" style="margin-top:6px;">
@@ -257,6 +271,27 @@
       <div class="row" style="margin-top:8px;"><button id="btnRunAll" class="primary">Run / resume project</button></div>
       <div class="row" style="margin-top:6px;"><button id="btnPause">Pause</button><button id="btnStop">Stop</button></div>
       <div class="hint" id="mediaStatus">Ready.</div>
+      <details style="margin-top:8px;">
+        <summary>Google Drive and project sharing</summary>
+        <div class="hint">Optional encrypted backups. Unlock and protect the project before linking it.</div>
+        <div class="row"><button id="btnDriveConnect">Connect Google Drive</button><button id="btnDriveStatus">Check connection</button></div>
+        <div class="row"><button id="btnDriveLink">Create Drive folder and back up</button><button id="btnDriveSync">Sync now</button></div>
+        <div class="row"><button id="btnExecutionStatus">Check execution</button><button id="btnRequestPause">Request pause</button></div>
+        <label><input type="checkbox" id="allowOffline"> Allow offline runs if Drive is unreachable</label>
+        <div class="hint">Offline runs cannot check other devices. Concurrent changes may require conflict recovery.</div>
+        <label for="driveFolder">Existing Drive folder ID</label><input id="driveFolder" type="text" placeholder="Folder ID">
+        <label for="drivePassword">Project password for restore</label>
+        <div class="password-field">
+          <input id="drivePassword" type="password" autocomplete="current-password">
+          <button type="button" class="toggle-password" data-for="drivePassword" aria-label="Show restore password" aria-pressed="false" title="Show password">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="eye-slash" d="m3 3 18 18"/></svg>
+          </button>
+        </div>
+        <button id="btnDriveRestore">Restore project to this device</button>
+        <button id="btnDriveRecover">Recover abandoned Drive lock</button>
+        <div class="hint" id="driveStatus">Drive is optional.</div>
+        <a id="driveLink" hidden target="_blank" rel="noopener noreferrer">Open project folder</a>
+      </details>
       <details style="margin-top:8px;" id="visualReview">
         <summary>Visual timeline</summary>
         <div class="hint">Generated visuals in narration order.</div>
@@ -264,8 +299,12 @@
       </details>
       <details style="margin-top:8px;">
         <summary>Recovery options</summary>
+        <button id="btnFindInterruptedVisual">Find next interrupted visual</button>
         <label for="retryId">Interrupted item ID</label><input type="text" id="retryId" placeholder="chunk_001">
         <button id="btnRetry">Reset item for retry</button>
+        <label for="recoveryImage">Existing Flow image for this item</label>
+        <input type="file" id="recoveryImage" accept="image/png,image/jpeg,image/webp">
+        <button id="btnImportImage">Import image for this item</button>
         <label for="recoveryAudio">Existing ElevenLabs audio file</label>
         <input type="file" id="recoveryAudio" accept="audio/*,.mp3,.wav,.m4a,.ogg,.webm">
         <button id="btnImportAudio">Import for this chunk</button>
@@ -290,6 +329,11 @@
         <label for="musicVolume">Music volume (0–0.3)</label><input type="number" id="musicVolume" min="0" max="0.3" step="0.01" value="0.08">
         <label for="sfxFile">Sound effect at start</label><input type="file" id="sfxFile" accept="audio/*">
         <button id="btnSaveAssets">Save project audio assets</button>
+      </details>
+      <details>
+        <summary>Project reference images</summary>
+        <input id="referenceFiles" type="file" accept="image/png,image/jpeg,image/webp" multiple>
+        <button id="btnSaveReferences">Save references to project</button>
       </details>
     </div>
 

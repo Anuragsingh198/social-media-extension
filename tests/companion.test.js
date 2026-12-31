@@ -23,6 +23,7 @@ test('local companion persists and verifies project files',async()=>{
       catch {await new Promise(r=>setTimeout(r,30));}
     }
     const headers={'X-Flow-Token':token};
+    assert.equal((await fetch(base+'/v1/health',{headers})).headers.get('X-Flow-Studio-Protocol'),'2');
     assert.equal((await fetch(base+'/v1/projects')).status,401);
     const put=await fetch(base+'/v1/file/projects/test-1/story.md',{method:'PUT',headers,body:'# Story\n\nHello.'});
     assert.equal(put.status,200);assert.equal((await put.json()).size,15);
@@ -32,6 +33,32 @@ test('local companion persists and verifies project files',async()=>{
     assert.ok((await list.json()).some(f=>f.path==='projects/test-1/story.md'));
     assert.equal((await fetch(base+'/v1/file/config/companion-token',{headers})).status,400);
     assert.equal((await fetch(base+'/v1/projects',{headers:{...headers,Origin:'https://example.com'}})).status,403);
+    const postAccess=async(action,data,extra={})=>fetch(base+'/v1/access/'+action,{method:'POST',
+      headers:{...headers,'Content-Type':'application/json',...extra},body:JSON.stringify(data)});
+    const created=await postAccess('create',{id:'private-1',password:'a sufficiently long password'});
+    assert.equal(created.status,200);
+    const {session}=await created.json(), authorized={...headers,'X-Project-Session':session};
+    const privateFile=base+'/v1/file/projects/private-1/story.md';
+    assert.equal((await fetch(privateFile,{method:'PUT',headers,body:'secret'})).status,403);
+    assert.equal((await fetch(privateFile,{method:'PUT',headers:authorized,body:'secret'})).status,200);
+    assert.equal((await fetch(privateFile,{headers})).status,403);
+    assert.equal((await postAccess('unlock',{id:'private-1',password:'wrong password here'})).status,403);
+    assert.equal((await postAccess('unlock',{id:'private-1',password:'a sufficiently long password'})).status,200);
+    const lease=await (await postAccess('lease',{id:'private-1'}, {'X-Project-Session':session})).json();
+    assert.ok(lease.lease);
+    assert.equal((await postAccess('lease',{id:'private-1'},{'X-Project-Session':session})).status,409);
+    assert.equal((await fetch(privateFile,{method:'PUT',headers:authorized,body:'blocked'})).status,409);
+    const leased={...authorized,'X-Project-Lease':lease.lease};
+    assert.equal((await postAccess('keepalive',{id:'private-1'},leased)).status,200);
+    assert.equal((await (await postAccess('monitor',{id:'private-1'},authorized)).json()).active,true);
+    assert.equal((await (await postAccess('pause',{id:'private-1'},authorized)).json()).requested,true);
+    assert.equal((await (await postAccess('renew',{id:'private-1'},leased)).json()).pauseRequested,true);
+    assert.equal((await fetch(privateFile,{method:'PUT',headers:leased,body:'updated'})).status,200);
+    assert.equal((await postAccess('release',{id:'private-1'},leased)).status,200);
+    assert.equal((await postAccess('lock',{id:'private-1'},authorized)).status,200);
+    assert.equal((await fetch(privateFile,{headers:authorized})).status,403);
+    assert.equal((await postAccess('unlock',{id:'private-1',password:'a sufficiently long password'})).status,200);
+    assert.equal((await fetch(base+'/v1/file/config/project-access/private-1.json',{headers})).status,400);
     const {spawnSync,execFileSync}=require('node:child_process');
     if(spawnSync('ffmpeg',['-version']).status===0 && spawnSync('ffprobe',['-version']).status===0) {
       const project=path.join(root,'projects','test-1');

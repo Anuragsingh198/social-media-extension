@@ -1,6 +1,20 @@
 // Resumable, disk-backed production workflow.
 const projectRoot=id=>'projects/'+id+'/';
 let currentState=null, control='run', busy=false, health=null, flowResolve=null;
+let leaseLost=false;
+function startLeaseChannel(id) {
+  let port=null,closed=false,retry=null;
+  function connect() {
+    if(closed) return;
+    try {
+      port=chrome.runtime.connect({name:'story-studio-lease'});
+      port.onDisconnect.addListener(()=>{if(!closed) retry=setTimeout(connect,1000);});
+      port.postMessage({id});
+    } catch {if(!closed) retry=setTimeout(connect,1000);}
+  }
+  connect();
+  return ()=>{closed=true;clearTimeout(retry);try {port?.disconnect();} catch {}};
+}
 globalThis.flowCompletion=null;
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 const value=id=>$(id).value.trim();
@@ -8,6 +22,36 @@ const asJson=text=>parseModelJson(text);
 const normalizeText=s=>String(s).replace(/[“”]/g,'"').replace(/[‘’]/g,"'").replace(/\s+/g,' ').trim();
 const validName=s=>typeof s==='string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(s);
 const fill=(template,vars)=>template.replace(/\{\{(\w+)\}\}/g,(m,k)=>vars[k] ?? m);
+function setPasswordVisible(button,visible) {
+  const input=$(button.dataset.for);
+  input.type=visible?'text':'password';
+  const label=button.dataset.for==='drivePassword'?'restore password':'project password';
+  button.setAttribute('aria-pressed',String(visible));
+  button.setAttribute('aria-label',(visible?'Hide ':'Show ')+label);
+  button.title=visible?'Hide password':'Show password';
+}
+function hidePasswords() {
+  document.querySelectorAll('.toggle-password').forEach(button=>setPasswordVisible(button,false));
+}
+if(typeof document!=='undefined') document.querySelectorAll('.toggle-password').forEach(button=>{
+  button.addEventListener('click',()=>setPasswordVisible(button,$(button.dataset.for).type==='password'));
+});
+function showProjectActions(mode) {
+  $('projectPassword').autocomplete=mode==='locked'?'current-password':'new-password';
+  $('projectPasswordLabel').textContent={
+    new:'New project password',
+    legacy:'Set a password for the selected project',
+    locked:'Enter the selected project password',
+    unlocked:'Project password'
+  }[mode] || 'Project password';
+  $('projectPassword').placeholder=mode==='locked'?'Enter existing password':
+    mode==='unlocked'?'Project unlocked':'At least 12 characters';
+  $('projectPassword').disabled=false;
+  $('btnLockProject').hidden=mode!=='unlocked';
+  $('btnCreateProject').hidden=mode!=='new';
+  $('btnUnlockProject').hidden=mode!=='locked';
+  $('btnProtectProject').hidden=mode!=='legacy';
+}
 let visualObserver=null;
 const visualUrls=new Set();
 function clearVisualReview() {
@@ -56,6 +100,7 @@ async function checkpoint(message) {
   await Companion.write(pathFor('logs/workflow.log'),currentState.logs.join('\n')+'\n');
 }
 async function boundary() {
+  if(leaseLost) throw new Error('Project lease expired. Check the current task before resuming.');
   if(control!=='run') {
     currentState.status=control==='pause'?'paused':'stopped';
     await checkpoint('Workflow '+currentState.status+'.');
@@ -68,6 +113,13 @@ async function loadPrompts() {
   if(!await Companion.exists('prompts/visual-generation.md'))
     await Companion.write('prompts/visual-generation.md',StudioVisuals.defaultPrompt,'text/markdown');
   $('visualPrompt').value=await Companion.text('prompts/visual-generation.md');
+}
+async function ensureProjectPrompts() {
+  for(const name of ['story-generation.md','scene-generation.md','visual-generation.md']) {
+    const dest=pathFor('prompts/'+name);
+    if(!await Companion.exists(dest))
+      await Companion.write(dest,await Companion.text('prompts/'+name),'text/markdown');
+  }
 }
 async function refreshProjects() {
   const ids=await Companion.json('/v1/projects');
@@ -111,19 +163,24 @@ function applyPrefs(p) {
 $('btnConnect').onclick=()=>connect().catch(e=>{$('connectionStatus').textContent='Connection failed';studioLog(e.message);});
 $('btnSavePrompts').onclick=async()=>{
   try {
+    if(busy) throw new Error('Pause the workflow before editing prompts.');
     if(!value('storyPrompt').includes('{{topic}}') || !value('scenePrompt').includes('{{story}}') ||
       !['{{chunk}}','{{scenes}}','{{mode}}','{{seconds}}'].every(s=>value('visualPrompt').includes(s)))
       throw new Error('Keep the required placeholders in each master prompt.');
-    await Companion.write('prompts/story-generation.md',value('storyPrompt'),'text/markdown');
-    await Companion.write('prompts/scene-generation.md',value('scenePrompt'),'text/markdown');
-    await Companion.write('prompts/visual-generation.md',value('visualPrompt'),'text/markdown');
-    studioLog('Master prompts saved to the local companion.');
+    const id=value('projectSelect'),prefix=id?projectRoot(id)+'prompts/':'prompts/';
+    if(id && !(await Companion.post('/v1/access/status',{id})).authorized) throw new Error('Unlock the project first.');
+    await Companion.write(prefix+'story-generation.md',value('storyPrompt'),'text/markdown');
+    await Companion.write(prefix+'scene-generation.md',value('scenePrompt'),'text/markdown');
+    await Companion.write(prefix+'visual-generation.md',value('visualPrompt'),'text/markdown');
+    studioLog('Master prompts saved '+(id?'to the project.':'as defaults.'));
   } catch(e){studioLog(e.message);}
 };
 async function selectState() {
   const id=$('projectSelect').value;
   if(id) {
     if(!validName(id)) throw new Error('Invalid project ID.');
+    const access=await Companion.post('/v1/access/status',{id});
+    if(!access.authorized) throw new Error('Unlock the selected project with its password first.');
     currentState=JSON.parse(await Companion.text(projectRoot(id)+'project-state.json'));
     if(currentState.id!==id) throw new Error('Project state does not match its directory.');
     $('studioTitle').value=currentState.title;
@@ -134,14 +191,56 @@ async function selectState() {
     if(!title || !topic) throw new Error('Enter a title and story description.');
     const slug=title.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,42) || 'project';
     const id=slug+'-'+crypto.randomUUID().slice(0,8);
+    const password=$('projectPassword').value;
+    if(password.length<12) throw new Error('Enter a new project password of at least 12 characters.');
+    const created=await Companion.post('/v1/access/create',{id,password});
+    await Companion.setSession(id,created.session);$('projectPassword').value='';
     currentState={version:1,id,title,topic,settings:preferences(),status:'new',logs:[],
       operations:{story:'pending',scenes:'pending'},audio:{},video:{},created:new Date().toISOString()};
     await checkpoint('Created project.');
     $('projectSelect').add(new Option(id,id));$('projectSelect').value=id;
+    hidePasswords();showProjectActions('unlocked');
   }
   await chrome.storage.local.set({lastCompanionProject:currentState.id});
   await chrome.storage.local.set({activeCompanionProject:{id:currentState.id,title:currentState.title}});
 }
+$('btnCreateProject').onclick=async()=>{
+  try {
+    if(busy) throw new Error('Pause the workflow first.');
+    if(value('projectSelect')) throw new Error('Select New project first.');
+    await selectState();
+    $('accessStatus').textContent='Project created and unlocked. Click Run / resume project to generate it.';
+  } catch(e) {$('accessStatus').textContent=e.message;}
+};
+$('btnUnlockProject').onclick=async()=>{
+  try {
+    const id=value('projectSelect'),password=$('projectPassword').value;
+    if(!id) throw new Error('Select a saved project first.');
+    const result=await Companion.post('/v1/access/unlock',{id,password});
+    await Companion.setSession(id,result.session);$('projectPassword').value='';hidePasswords();
+    $('accessStatus').textContent='Project unlocked for this Chrome session.';
+    await $('projectSelect').onchange();
+  } catch(e) {$('accessStatus').textContent=e.message;}
+};
+$('btnProtectProject').onclick=async()=>{
+  try {
+    if(busy) throw new Error('Pause the workflow first.');
+    const id=value('projectSelect'),password=$('projectPassword').value;
+    if(!id) throw new Error('Select a legacy project first.');
+    const result=await Companion.post('/v1/access/protect',{id,password});
+    await Companion.setSession(id,result.session);$('projectPassword').value='';hidePasswords();showProjectActions('unlocked');
+    $('accessStatus').textContent=result.warning || 'Password protection enabled.';
+  } catch(e) {$('accessStatus').textContent=e.message;}
+};
+$('btnLockProject').onclick=async()=>{
+  try {
+    if(busy) throw new Error('Pause the workflow first.');
+    const id=value('projectSelect');if(!id) throw new Error('Select a project first.');
+    await Companion.post('/v1/access/lock',{id});
+    await Companion.setSession(id,null);
+    await $('projectSelect').onchange();
+  } catch(e) {$('accessStatus').textContent=e.message;}
+};
 async function paidPost(route,data) {
   const retries=currentState.settings.retryChecks;
   for(let attempt=0;;attempt++) {
@@ -227,7 +326,7 @@ function normalizeStoryMarkdown(raw,title) {
 }
 async function generateStory() {
   await operation('story',async()=>{
-    const template=await Companion.text('prompts/story-generation.md');
+    const template=await Companion.text(pathFor('prompts/story-generation.md'));
     const raw=await writer(fill(template,{title:currentState.title,topic:currentState.topic}),'story');
     const story=normalizeStoryMarkdown(raw,currentState.title);
     await Companion.write(pathFor('story.md'),story,'text/markdown');
@@ -238,11 +337,12 @@ async function generateStory() {
 async function generatePlan() {
   await operation('scenes',async()=>{
     const story=await Companion.text(pathFor('story.md'));
-    const template=await Companion.text('prompts/scene-generation.md');
+    const template=await Companion.text(pathFor('prompts/scene-generation.md'));
     let prompt=fill(template,{title:currentState.title,story});
     if(currentState.settings.reuseCharacters) {
-      const profiles=await Companion.json('/v1/file/memory/character-profiles.json');
-      prompt+='\n\nReusable character and style references, where relevant:\n'+JSON.stringify(profiles);
+      const file=pathFor('assets/character-profile.json');
+      if(await Companion.exists(file))
+        prompt+='\n\nReusable character and style references, where relevant:\n'+await Companion.text(file);
     }
     const raw=await writer(prompt,'scenes');
     const plan=validatePlan(asJson(raw),story), md=sceneMarkdown(plan);
@@ -269,6 +369,10 @@ async function ensureAudio(chunk) {
     throw new Error('Saved audio is missing for '+chunk.id+'. Reset it explicitly to regenerate.');
   }
   if(entry?.status==='inflight') {
+    const base=entry.base || assetBase(id);
+    // A Flow result may have reached extension storage before the companion upload failed.
+    await chrome.runtime.sendMessage({type:'recoverStagedAsset',projectId:currentState.id,
+      outputPath:folder+'/'+base,kind}).catch(()=>null);
     const files=await Companion.list('projects/'+currentState.id);
     const found=files.find(f=>f.path.startsWith(pathFor('audio/'+(entry.base || assetBase(chunk.id))+'.')) && f.size>0);
     if(found) {
@@ -350,28 +454,13 @@ async function timeline(plan) {
     const a=currentState.audio[chunk.id];
     if(!a || a.status!=='done') throw new Error('Missing audio '+chunk.id);
     audio.push(a.file);
-    const total=chunk.scenes.reduce((n,s)=>n+normalizeText(s.narration).length,0);
     let alignment=null;
     const alignmentFile=pathFor('subtitles/'+(a.base || chunk.id)+'-alignment.json');
     if(await Companion.exists(alignmentFile)) {
       const candidate=await Companion.json('/v1/file/'+alignmentFile);
       if(candidate.characters?.join('')===chunk.text && Array.isArray(candidate.character_start_times_seconds)) alignment=candidate;
     }
-    let used=0, rawCursor=0;
-    const boundaries=[0];
-    for(let i=1;i<chunk.scenes.length;i++) {
-      used+=normalizeText(chunk.scenes[i-1].narration).length;
-      const next=chunk.scenes[i].narration;
-      const index=chunk.text.indexOf(next,rawCursor);
-      let t=a.duration*used/total;
-      if(alignment && index>=0) {
-        const measured=alignment.character_start_times_seconds[index];
-        if(Number.isFinite(measured) && measured>boundaries[i-1] && measured<a.duration) t=measured;
-        rawCursor=index+next.length;
-      }
-      boundaries.push(t);
-    }
-    boundaries.push(a.duration);
+    const boundaries=StudioVisuals.timedBoundaries(chunk.text,chunk.scenes,alignment,a.duration);
     for(let i=0;i<chunk.scenes.length;i++) {
       const scene=chunk.scenes[i], start=cursor+boundaries[i], end=cursor+boundaries[i+1];
       scenes.push({...scene,chunkId:chunk.id,start,end,duration:end-start});
@@ -438,6 +527,21 @@ async function ensureVisual(id,kind,prompt,number) {
   await checkpoint('Saved '+kind+' '+id+'.');
   return entry;
 }
+async function recoverBrowserVisual(chunk,scenes,mode) {
+  if(health?.claudeApi) return null;
+  try {
+    const tab=await siteTab('claude');
+    await chrome.scripting.executeScript({target:{tabId:tab.id},files:['assistant.js']});
+    const response=await chrome.tabs.sendMessage(tab.id,{type:'studioReadClaudeResponse'});
+    if(!response?.text) return null;
+    const result=StudioVisuals.validate(asJson(response.text),chunk,mode,scenes,currentState.settings.visualSeconds || 6);
+    await Companion.write(pathFor('assets/visuals-'+chunk.id+'-response.txt'),response.text);
+    await Companion.write(pathFor('assets/visual-plan_'+chunk.id+'.json'),JSON.stringify(result,null,2),'application/json');
+    currentState.visualPlans[chunk.id]='done';
+    await checkpoint('Recovered matching Claude visual plan for '+chunk.id+'.');
+    return result;
+  } catch {return null;}
+}
 async function visualPlanFor(chunk,scenes,plan) {
   const file=pathFor('assets/visual-plan_'+chunk.id+'.json');
   const mode=currentState.settings.visualMode || 'image';
@@ -462,11 +566,15 @@ async function visualPlanFor(chunk,scenes,plan) {
       } catch {}
       }
     }
+    if(currentState.visualPlans[chunk.id]==='inflight') {
+      const recovered=await recoverBrowserVisual(chunk,scenes,mode);
+      if(recovered) return recovered;
+    }
     if(currentState.visualPlans[chunk.id]==='inflight')
-      throw new Error('Visual planning for '+chunk.id+' was interrupted. Review Claude, then reset visuals_'+chunk.id+' if needed.');
+      throw new Error('No matching complete Claude visual plan found for '+chunk.id+'. Open the matching Claude conversation and resume, or review it before resetting visuals_'+chunk.id+'.');
   }
   await boundary();
-  const template=await Companion.text('prompts/visual-generation.md');
+  const template=await Companion.text(pathFor('prompts/visual-generation.md'));
   const input=scenes.map(s=>({id:s.id,narration:s.narration,seconds:s.duration,visual_description:s.visual_description,
     flow_prompt:s.flow_prompt,characters:s.characters,environment:s.environment,camera:s.camera,emotion:s.emotion}));
   const prompt=fill(template,{chunk:chunk.id,style:JSON.stringify({style:plan.style,characters:plan.characters}),
@@ -476,6 +584,10 @@ async function visualPlanFor(chunk,scenes,plan) {
   let raw,result;
   try {raw=await writer(prompt,'visuals');}
   catch(e) {
+    if(e.message.includes('response did not finish within the time limit')) {
+      const recovered=await recoverBrowserVisual(chunk,scenes,mode);
+      if(recovered) return recovered;
+    }
     if(e.message==='Claude response was stopped. Resume to request it again.') {
       delete currentState.visualPlans[chunk.id];
       await checkpoint('Claude stopped before completing visuals for '+chunk.id+'.');
@@ -483,6 +595,7 @@ async function visualPlanFor(chunk,scenes,plan) {
     throw e;
   }
   await Companion.write(pathFor('assets/visuals-response.txt'),raw);
+  await Companion.write(pathFor('assets/visuals-'+chunk.id+'-response.txt'),raw);
   try {result=StudioVisuals.validate(asJson(raw),chunk,mode,scenes,currentState.settings.visualSeconds || 6);}
   catch(e) {
     await boundary();
@@ -504,9 +617,13 @@ async function generateVisuals(plan,tl) {
     const audio=currentState.audio[chunk.id];
     const alignmentFile=pathFor('subtitles/'+(audio.base || chunk.id)+'-alignment.json');
     const alignment=await Companion.exists(alignmentFile)?JSON.parse(await Companion.text(alignmentFile)):null;
+    let textCursor=0;
     for(let i=0;i<scenes.length;i++) {
       const scene=scenes[i];
-      const shots=StudioVisuals.place(scene,visualPlan.scenes[i].shots,alignment,chunk.text,chunkStart);
+      const match=StudioVisuals.findTextRange(chunk.text,scene.narration,textCursor);
+      if(!match) throw new Error('Cannot align narration for '+scene.id+'.');
+      textCursor=match.end;
+      const shots=StudioVisuals.place(scene,visualPlan.scenes[i].shots,alignment,chunk.text,chunkStart,match.start);
       for(let j=0;j<shots.length;j++) {
         const shot=shots[j], id=scene.id+'_shot_'+String(j+1).padStart(3,'0');
         const record={...shot,id,sceneId:scene.id,chunkId:chunk.id,assets:[]};
@@ -538,6 +655,12 @@ async function assemble(tl,segments) {
   await boundary();
   const state=currentState;
   if(state.render?.status==='complete' && await Companion.exists(pathFor('output/final.mp4'))) return;
+  if(state.render?.job && await Companion.exists(pathFor('assets/render-receipt.json'))) {
+    const receipt=JSON.parse(await Companion.text(pathFor('assets/render-receipt.json')));
+    if(receipt.job===state.render.job && await Companion.exists(pathFor('output/final.mp4'))) {
+      state.render.status='complete';await checkpoint('Recovered completed render.');return;
+    }
+  }
   if(state.render?.status==='inflight' && !state.render.job)
     throw new Error('Render may have started. Check the companion and reset render if necessary.');
   if(!state.render?.job) {
@@ -551,7 +674,7 @@ async function assemble(tl,segments) {
   }
   for(;;) {
     await boundary();
-    const job=await Companion.json('/v1/jobs/'+state.render.job);
+    const job=await Companion.json('/v1/jobs/'+state.render.job,{project:state.id});
     $('mediaStatus').textContent='FFmpeg rendering '+job.progress+'%';
     if(job.status==='failed') throw new Error(job.error);
     if(job.status==='complete') {
@@ -563,11 +686,31 @@ async function assemble(tl,segments) {
 }
 async function runProject() {
   if(busy) return;
-  busy=true;control='run';currentState=null;
+  busy=true;control='run';currentState=null;leaseLost=false;
+  let leaseId=null,heartbeat=null,closeLeaseChannel=null;
   try {
     health=await Companion.json('/v1/health');
     if(!health.ffmpeg) throw new Error('Install ffmpeg and ffprobe, then restart the companion.');
     await selectState();
+    const lease=await Companion.post('/v1/access/lease',{id:currentState.id,allowOffline:$('allowOffline').checked});
+    if(lease.offline) studioLog('Running offline. Other devices cannot be checked until Drive reconnects.');
+    leaseId=currentState.id;await Companion.setLease(leaseId,lease.lease);
+    closeLeaseChannel=startLeaseChannel(leaseId);
+    // Drive may have fast-forwarded the local checkpoint while acquiring the lease.
+    await selectState();
+    let renewing=false;
+    heartbeat=setInterval(async()=>{
+      if(renewing) return;
+      renewing=true;
+      try {
+        const result=await Companion.post('/v1/access/renew',{id:leaseId});
+        if(result.pauseRequested && control==='run') {
+          control='pause';studioLog('Another authorized session requested a pause.');
+        }
+      } catch {leaseLost=true;control='pause';}
+      finally {renewing=false;}
+    },15000);
+    await ensureProjectPrompts();
     if(health.elevenLabsApi && !currentState.settings.voiceId) throw new Error('Set an ElevenLabs voice ID.');
     currentState.status='running';await checkpoint('Resuming workflow.');
     // Connection retries occur before any generation request.
@@ -612,25 +755,25 @@ async function runProject() {
     await assemble(tl,segments);
     currentState.status='complete';
     await checkpoint('Production complete.');
-    await Companion.write('memory/preferences.json',JSON.stringify(currentState.settings,null,2),'application/json');
-    let profiles={};
-    try {profiles=await Companion.json('/v1/file/memory/character-profiles.json');} catch {}
-    profiles[currentState.id]={title:currentState.title,characters:plan.characters || [],style:plan.style || ''};
-    await Companion.write('memory/character-profiles.json',JSON.stringify(profiles,null,2),'application/json');
-    let history=[];
-    try {history=await Companion.json('/v1/file/memory/generation-history.json');} catch {}
-    if(!Array.isArray(history)) history=[];
-    if(!history.some(h=>h.id===currentState.id)) history.push({id:currentState.id,title:currentState.title,completed:new Date().toISOString()});
-    await Companion.write('memory/generation-history.json',JSON.stringify(history,null,2),'application/json');
+    await Companion.write(pathFor('assets/character-profile.json'),JSON.stringify({title:currentState.title,
+      characters:plan.characters || [],style:plan.style || ''},null,2),'application/json');
     $('mediaStatus').textContent='Complete · projects/'+currentState.id+'/output/final.mp4';
   } catch(e) {
     studioLog('Workflow stopped: '+e.message);
     $('mediaStatus').textContent=e.message;
-    if(currentState) {
+    if(currentState && leaseId) {
       currentState.status=control==='pause'?'paused':control==='stop'?'stopped':'needs-attention';
       try {await checkpoint(e.message);} catch {}
     }
-  } finally {busy=false;globalThis.flowCompletion=null;await refreshProjects().catch(()=>{});}
+  } finally {
+    if(heartbeat) clearInterval(heartbeat);
+    closeLeaseChannel?.();
+    if(leaseId) {
+      await Companion.post('/v1/access/release',{id:leaseId}).catch(e=>studioLog('Drive sync or lease release needs attention. '+e.message));
+      await Companion.setLease(leaseId,null).catch(()=>{});
+    }
+    busy=false;globalThis.flowCompletion=null;await refreshProjects().catch(()=>{});
+  }
 }
 $('btnRunAll').onclick=runProject;
 $('btnPause').onclick=()=>{if(busy){control='pause';studioLog('Pausing after the current operation.');}};
@@ -678,6 +821,37 @@ $('btnImportAudio').onclick=async()=>{
     studioLog('Imported '+chunk+'. Resume the project to use it.');
   } catch(e){studioLog(e.message);}
 };
+$('btnFindInterruptedVisual').onclick=async()=>{
+  try {
+    if(busy) throw new Error('Pause the workflow first.');
+    const id=value('projectSelect');if(!id) throw new Error('Select and unlock a project first.');
+    const state=JSON.parse(await Companion.text(projectRoot(id)+'project-state.json'));
+    const item=Object.keys(state.video || {}).filter(k=>/^scene_\d+_shot_\d+(?:_part_\d+)?$/.test(k) &&
+      state.video[k].status==='inflight').sort().find(Boolean);
+    if(!item) {studioLog('No interrupted visual shots found.');return;}
+    $('retryId').value=item;
+    studioLog('Next interrupted visual: '+item+'. Import its existing output or check Flow before resetting it.');
+  } catch(e){studioLog(e.message);}
+};
+$('btnImportImage').onclick=async()=>{
+  try {
+    if(busy) throw new Error('Pause the workflow first.');
+    const id=value('projectSelect'),item=value('retryId'),file=$('recoveryImage').files[0];
+    if(!id || !item || !file) throw new Error('Select a project, interrupted shot ID and image.');
+    const state=JSON.parse(await Companion.text(projectRoot(id)+'project-state.json')), entry=state.video?.[item];
+    if(!entry || entry.status!=='inflight' || entry.kind!=='image') throw new Error('Choose an interrupted image shot.');
+    const ext={'image/png':'png','image/jpeg':'jpg','image/webp':'webp'}[file.type];
+    if(!ext || file.size<250 || file.size>20*1024*1024) throw new Error('Use a PNG, JPEG or WebP image up to 20 MiB.');
+    if(!confirm('Confirm this is the correct Flow image for '+item+'.')) return;
+    const base=entry.base || item, rel='images/'+base+'.'+ext;
+    if(await Companion.exists(projectRoot(id)+rel)) throw new Error('A file already exists for this attempt. Resume to recover it.');
+    await Companion.put(projectRoot(id)+rel,file);
+    state.video[item]={status:'done',base,file:rel,kind:'image'};state.render=null;state.status='paused';
+    state.logs.push(new Date().toISOString()+' Imported image '+item+'.');
+    await Companion.write(projectRoot(id)+'project-state.json',JSON.stringify(state,null,2),'application/json');
+    $('recoveryImage').value='';studioLog('Recovered '+item+'. Resume the project.');
+  } catch(e){studioLog(e.message);}
+};
 $('btnRetry').onclick=async()=>{
   try {
     if(busy) throw new Error('Pause or stop the workflow first.');
@@ -718,7 +892,6 @@ $('btnSaveSettings').onclick=async()=>{
       throw new Error('Voice settings are locked after audio generation begins. Create a new project for a different voice.');
     state.settings=settings;state.render=null;
     await Companion.write(projectRoot(id)+'project-state.json',JSON.stringify(state,null,2),'application/json');
-    await Companion.write('memory/preferences.json',JSON.stringify(settings,null,2),'application/json');
     studioLog('Project settings saved.');
   } catch(e) {studioLog(e.message);}
 };
@@ -739,6 +912,25 @@ $('btnSaveAssets').onclick=async()=>{
     studioLog('Project audio assets saved. Resume to assemble.');
   } catch(e){studioLog(e.message);}
 };
+$('btnSaveReferences').onclick=async()=>{
+  try {
+    if(busy) throw new Error('Pause the workflow before changing references.');
+    const id=value('projectSelect'),files=[...$('referenceFiles').files];
+    if(!id || !files.length) throw new Error('Select an unlocked project and reference images.');
+    const listFile=projectRoot(id)+'assets/reference-images.json';
+    const refs=await Companion.exists(listFile)?JSON.parse(await Companion.text(listFile)):[];
+    for(const file of files) {
+      const ext={'image/png':'png','image/jpeg':'jpg','image/webp':'webp'}[file.type];
+      if(!ext || file.size>20*1024*1024) throw new Error('Use PNG, JPEG or WebP images up to 20 MiB.');
+      const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),b=>b.toString(16).padStart(2,'0')).join('');
+      const rel='assets/references/'+hash+'.'+ext;
+      if(!await Companion.exists(projectRoot(id)+rel)) await Companion.put(projectRoot(id)+rel,file);
+      if(!refs.some(r=>r.hash===hash)) refs.push({file:rel,hash,name:file.name});
+    }
+    await Companion.write(listFile,JSON.stringify(refs,null,2),'application/json');
+    $('referenceFiles').value='';studioLog('Project reference images saved.');
+  } catch(e){studioLog(e.message);}
+};
 chrome.storage.local.get(['companionToken','lastCompanionProject']).then(async s=>{
   if(s.companionToken) {
     $('companionToken').value=s.companionToken;
@@ -754,14 +946,85 @@ chrome.storage.local.get(['companionToken','lastCompanionProject']).then(async s
 $('projectSelect').onchange=async()=>{
   try {
     clearVisualReview();
-    const id=value('projectSelect');if(!id)return;
+    $('projectPassword').value='';hidePasswords();
+    const id=value('projectSelect');if(!id){showProjectActions('new');$('accessStatus').textContent='Enter a title, story description and a new password, then click Create project.';await loadPrompts();return;}
+    showProjectActions('loading');$('accessStatus').textContent='Checking selected project…';
+    const access=await Companion.post('/v1/access/status',{id});
+    if(value('projectSelect')!==id) return;
+    showProjectActions(access.protected?(access.authorized?'unlocked':'locked'):'legacy');
+    $('accessStatus').textContent=access.protected?(access.authorized?'Project unlocked.':'Enter the project password and click Unlock selected project.'):
+      'Existing project has no password yet. Enter a new password of at least 12 characters and click Set password for selected project.';
+    if(!access.authorized) return;
     const s=JSON.parse(await Companion.text(projectRoot(id)+'project-state.json'));
     $('studioTitle').value=s.title;$('studioIdea').value=s.topic;applyPrefs(s.settings);
     $('mediaStatus').textContent=s.status+' · '+id;
+    for(const [field,name] of [['storyPrompt','story-generation.md'],['scenePrompt','scene-generation.md'],['visualPrompt','visual-generation.md']]) {
+      const file=projectRoot(id)+'prompts/'+name;
+      $(field).value=await Companion.text(await Companion.exists(file)?file:'prompts/'+name);
+    }
     const timeline=projectRoot(id)+'assets/visual-timeline.json';
     if(await Companion.exists(timeline)) {
       const shots=JSON.parse(await Companion.text(timeline));
       if(Array.isArray(shots)) for(const shot of shots) appendVisualReview(shot,id);
     }
   } catch(e){studioLog(e.message);}
+};
+
+function showDriveFolder(folder) {
+  const link=$('driveLink');link.hidden=!folder;
+  if(folder) link.href='https://drive.google.com/drive/folders/'+encodeURIComponent(folder);
+}
+const driveAction=(action,data={})=>Companion.post('/v1/drive/'+action,data);
+const driveMessage=message=>{$('driveStatus').textContent=message;};
+for(const [button,action] of [['btnExecutionStatus','monitor'],['btnRequestPause','pause']]) $(button).onclick=async()=>{
+  try {
+    const id=value('projectSelect');if(!id) throw new Error('Select and unlock a project first.');
+    const result=await Companion.post('/v1/access/'+action,{id});
+    driveMessage(action==='monitor' ? (result.active?'Running or locked by '+result.owner+'.':'No active execution lock.') :
+      (result.requested?'Pause requested. The running session will pause at its next operation boundary.':'No active execution found.'));
+  } catch(e){driveMessage(e.message);}
+};
+$('btnDriveConnect').onclick=async()=>{
+  try {
+    const result=await driveAction('authorize');
+    await chrome.tabs.create({url:result.url});driveMessage('Complete Google consent in the opened tab, then check connection.');
+  } catch(e){driveMessage(e.message);}
+};
+$('btnDriveStatus').onclick=async()=>{
+  try {
+    const id=value('projectSelect'),status=await driveAction('status',id?{id}:{});
+    driveMessage(!status.configured?'Configure the Google desktop OAuth client and vault key on the companion.':
+      !status.connected?'Google Drive is disconnected.':status.syncError?'Sync needs attention: '+status.syncError:
+      status.link?'Connected · project linked.':'Connected · project not linked.');
+    showDriveFolder(status.link?.folder);
+  } catch(e){driveMessage(e.message);}
+};
+for(const [button,action] of [['btnDriveLink','link'],['btnDriveSync','sync']]) $(button).onclick=async()=>{
+  try {
+    if(busy) throw new Error('Pause the workflow first.');
+    const id=value('projectSelect');if(!id) throw new Error('Select and unlock a project first.');
+    driveMessage('Working…');const result=await driveAction(action,{id});
+    if(result.folder) showDriveFolder(result.folder);
+    driveMessage(result.linked?'Encrypted backup is up to date.':'This project is not linked to Drive.');
+  } catch(e){driveMessage(e.message);}
+};
+$('btnDriveRestore').onclick=async()=>{
+  try {
+    if(busy) throw new Error('Pause the workflow first.');
+    const folder=value('driveFolder'),password=$('drivePassword').value;
+    if(!folder || !password) throw new Error('Enter the Drive folder ID and project password.');
+    driveMessage('Restoring…');const result=await driveAction('restore',{folder,password});
+    $('drivePassword').value='';hidePasswords();await Companion.setSession(result.id,result.session);
+    await refreshProjects();$('projectSelect').value=result.id;await $('projectSelect').onchange();
+    showDriveFolder(folder);driveMessage('Project restored. Click Run / resume project.');
+  } catch(e){driveMessage(e.message);}
+};
+$('btnDriveRecover').onclick=async()=>{
+  try {
+    if(busy) throw new Error('Pause the workflow first.');
+    const id=value('projectSelect');if(!id) throw new Error('Select and unlock the project first.');
+    if(!confirm('Only continue after confirming every other device has stopped this project. Releasing an active lock can duplicate generations.')) return;
+    const result=await driveAction('recover-lock',{id,confirm:id});
+    driveMessage(result.released?'Released lock held by '+result.owner+'.':'No held lock found.');
+  } catch(e){driveMessage(e.message);}
 };
