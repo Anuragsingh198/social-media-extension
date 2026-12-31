@@ -32,5 +32,31 @@ test('local companion persists and verifies project files',async()=>{
     assert.ok((await list.json()).some(f=>f.path==='projects/test-1/story.md'));
     assert.equal((await fetch(base+'/v1/file/config/companion-token',{headers})).status,400);
     assert.equal((await fetch(base+'/v1/projects',{headers:{...headers,Origin:'https://example.com'}})).status,403);
+    const {spawnSync,execFileSync}=require('node:child_process');
+    if(spawnSync('ffmpeg',['-version']).status===0 && spawnSync('ffprobe',['-version']).status===0) {
+      const project=path.join(root,'projects','test-1');
+      await fs.mkdir(path.join(project,'audio'),{recursive:true});
+      await fs.mkdir(path.join(project,'videos'),{recursive:true});
+      await fs.mkdir(path.join(project,'subtitles'),{recursive:true});
+      const ff=args=>execFileSync('ffmpeg',['-hide_banner','-loglevel','error','-y',...args],{stdio:'pipe'});
+      ff(['-f','lavfi','-i','anullsrc=r=48000:cl=stereo','-t','1','-c:a','pcm_s16le',path.join(project,'audio','chunk.wav')]);
+      ff(['-f','lavfi','-i','color=c=blue:s=320x180:r=30','-t','1.2','-c:v','libx264','-pix_fmt','yuv420p',path.join(project,'videos','scene.mp4')]);
+      await fs.mkdir(path.join(project,'images'),{recursive:true});
+      ff(['-f','lavfi','-i','color=c=red:s=320x180','-frames:v','1','-threads','1',path.join(project,'images','scene.png')]);
+      await fs.writeFile(path.join(project,'subtitles','narration.srt'),'1\n00:00:00,000 --> 00:00:01,000\nTest subtitle.\n');
+      const post=async(route,data)=>fetch(base+route,{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify(data)});
+      const started=await post('/v1/render',{project:'test-1',audio:['audio/chunk.wav'],segments:[
+        {file:'images/scene.png',type:'image',duration:0.5,scene:'scene_1'},
+        {file:'videos/scene.mp4',type:'video',duration:0.5,scene:'scene_2'}],subtitles:'subtitles/narration.srt'});
+      assert.equal(started.status,202);
+      const job=await started.json();let result;
+      for(let i=0;i<600;i++) {
+        result=await (await fetch(base+'/v1/jobs/'+job.id,{headers})).json();
+        if(result.status!=='running') break;
+        await new Promise(r=>setTimeout(r,200));
+      }
+      assert.equal(result.status,'complete',result.error);
+      assert.ok((await fs.stat(path.join(project,'output','final.mp4'))).size>0);
+    }
   } finally {child.kill();await new Promise(r=>child.once('close',r));await fs.rm(root,{recursive:true,force:true});}
 });

@@ -76,6 +76,16 @@ function matchesSite(raw,site) {
 }
 const openingTabs=new Map();
 let flowTabId=null;
+let studioFlowRunId=null;
+async function prepareFlowVideo(kind='video') {
+  const tab=await siteTab('flow');
+  flowTabId=tab.id;
+  await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});
+  let result;
+  try {result=await chrome.tabs.sendMessage(tab.id,{type:'flowMediaPreflight',kind});}
+  catch {throw new Error('Refresh the Flow tab after reloading the extension, then resume.');}
+  if(!result?.ok) throw new Error(result?.error || 'Flow video mode could not be checked. Refresh the Flow tab.');
+}
 async function siteTab(site) {
   if(!siteUrls[site]) throw new Error('Unknown site: '+site);
   if(openingTabs.has(site)) return openingTabs.get(site);
@@ -176,7 +186,9 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === 'status') {
     if (flowTabId !== null && sender.tab && sender.tab.id !== flowTabId) return;
     log(msg.text);
-    if(globalThis.flowCompletion && msg.finished) globalThis.flowCompletion(Boolean(msg.success));
+    if(msg.runId && msg.runId===studioFlowRunId) studioLog(msg.text);
+    if(globalThis.flowCompletion && msg.finished && msg.runId && msg.runId===studioFlowRunId)
+      globalThis.flowCompletion({success:Boolean(msg.success),submitted:msg.submitted,error:msg.error});
     if (msg.done !== undefined) $('from').value = msg.done + 1;
     if (msg.progress) {
       const { current, total } = msg.progress;

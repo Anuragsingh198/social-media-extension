@@ -1,4 +1,4 @@
-importScripts('media-store.js','companion-client.js');
+importScripts('media-store.js','companion-client.js','download-matching.js');
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
 
 async function trustedClick(tabId, x, y) {
@@ -25,18 +25,82 @@ async function trustedClick(tabId, x, y) {
   } catch (e) {
     return { ok: false, error: e.message };
   } finally {
-    if (attached) chrome.debugger.detach(target).catch(() => {});
+    if (attached) await chrome.debugger.detach(target).catch(() => {});
   }
+}
+
+// Insert paragraphs through the browser's editing commands for rich-text editors.
+async function trustedType(tabId,text) {
+  const target={tabId};let attached=false;
+  try {
+    await chrome.debugger.attach(target,'1.3');attached=true;
+    const command=(method,params)=>chrome.debugger.sendCommand(target,method,params);
+    // The content script has selected the editor's contents with a DOM Range.
+    await command('Input.dispatchKeyEvent',{type:'keyDown',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8});
+    await command('Input.dispatchKeyEvent',{type:'keyUp',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8});
+    await command('Input.insertText',{text:String(text)});
+    return {ok:true};
+  } catch(e) {return {ok:false,error:e.message};}
+  finally {if(attached) await chrome.debugger.detach(target).catch(()=>{});}
 }
 
 // Downloads & trusted clicks are done here because content scripts cannot use chrome.downloads or chrome.debugger.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if(msg.type==='saveAudioVersionMarker' && sender.tab) {
+    (async()=>{
+      try {
+        if(!/^https:\/\/elevenlabs\.io\//.test(sender.tab.url || '') ||
+          !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(msg.projectId || '') ||
+          !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(msg.base || '')) throw new Error('Invalid version marker.');
+        await Companion.write('projects/'+msg.projectId+'/assets/'+msg.base+'-version.json',JSON.stringify(msg.marker),'application/json');
+        sendResponse({ok:true});
+      } catch(e) {sendResponse({ok:false,error:e.message});}
+    })();
+    return true;
+  }
+  if(msg.type==='audioEditorDiagnostic' && sender.tab) {
+    (async()=>{
+      try {
+        if(!/^https:\/\/elevenlabs\.io\//.test(sender.tab.url || '') ||
+          !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(msg.projectId || '') ||
+          !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(msg.base || '')) throw new Error('Invalid diagnostic.');
+        await Companion.write('projects/'+msg.projectId+'/assets/'+msg.base+'-editor-diagnostic.json',
+          JSON.stringify({expected:msg.expected,candidates:msg.candidates},null,2),'application/json');
+        sendResponse({ok:true});
+      } catch(e) {sendResponse({ok:false,error:e.message});}
+    })();
+    return true;
+  }
+  if(msg.type==='trustedType' && sender.tab) {
+    trustedType(sender.tab.id,msg.text).then(sendResponse);
+    return true;
+  }
+  if((msg.type==='collectAudioDownload' || msg.type==='findExistingAudioDownload') &&
+    (msg.type==='findExistingAudioDownload' ? !sender.tab && sender.id===chrome.runtime.id : Boolean(sender.tab))) {
+    (async()=>{
+      try {
+        if((sender.tab && !/^https:\/\/elevenlabs\.io\//.test(sender.tab.url || '')) ||
+          !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(msg.projectId || '') ||
+          !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(msg.base || '') ||
+          !Number.isFinite(msg.started)) throw new Error('Invalid audio download request.');
+        const items=await chrome.downloads.search({startedAfter:new Date(msg.started-500).toISOString(),orderBy:['startTime']});
+        const match=matchAudioDownload(items,msg.started,true);
+        if(match.ambiguous) throw new Error('Multiple audio downloads match. Use Recovery options to import the correct file.');
+        const item=match.item;
+        if(!item || item.state==='in_progress') return sendResponse({ok:true,pending:true,found:Boolean(item)});
+        if(item.state!=='complete') throw new Error('ElevenLabs download was interrupted.');
+        const saved=await Companion.post('/v1/import-download',{project:msg.projectId,base:msg.base,source:item.filename});
+        sendResponse({ok:true,localPath:'projects/'+msg.projectId+'/'+saved.file});
+      } catch(e) {sendResponse({ok:false,error:e.message});}
+    })();
+    return true;
+  }
   if(msg.type==='storeTextResponse') {
     (async()=>{
       try {
         const {activeCompanionProject}=await chrome.storage.local.get('activeCompanionProject');
         const id=msg.projectId || activeCompanionProject?.id;
-        if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(id || '') || !['story','scenes'].includes(msg.task)) throw new Error('No active project.');
+        if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(id || '') || !['story','scenes','visuals'].includes(msg.task)) throw new Error('No active project.');
         await Companion.write('projects/'+id+'/assets/'+msg.task+'-response.txt',msg.text);
         sendResponse({ok:true});
       } catch(e) {sendResponse({ok:false,error:e.message});}
@@ -52,7 +116,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const {activeCompanionProject}=await chrome.storage.local.get('activeCompanionProject');
           const id=msg.projectId || (activeCompanionProject?.title===msg.project ? activeCompanionProject.id : null);
           if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(id || '')) throw new Error('No active local project.');
-          const ext=msg.kind==='audio' ? (blob.type.includes('wav')?'wav':'mp3') :
+          const ext=msg.kind==='audio' ? (blob.type.includes('wav')?'wav':'mp3') : msg.kind==='image' ?
+            (blob.type.includes('jpeg')?'jpg':blob.type.includes('webp')?'webp':'png') :
             (blob.type.includes('webm')?'webm':blob.type.includes('quicktime')?'mov':'mp4');
           localPath='projects/'+id+'/'+msg.outputPath+'.'+ext;
           await Companion.put(localPath,blob);

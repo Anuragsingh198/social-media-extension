@@ -1,5 +1,5 @@
 // Local-only project file and FFmpeg companion. Node.js 20+.
-const http=require('node:http'), fs=require('node:fs/promises'), path=require('node:path');
+const http=require('node:http'), fs=require('node:fs/promises'), path=require('node:path'), os=require('node:os');
 const crypto=require('node:crypto'), {spawn}=require('node:child_process');
 const root=path.resolve(process.env.FLOW_STUDIO_HOME || path.join(__dirname,'..','youtube-automation'));
 const port=Number(process.env.FLOW_STUDIO_PORT || 8765);
@@ -83,11 +83,12 @@ async function renderProject(id,spec,job) {
   for(let i=0;i<spec.segments.length;i++) {
     const seg=spec.segments[i];
     if(!seconds(seg.duration)) throw new Error('Invalid segment duration.');
-    const input=local(seg.file), info=await probe(input);
-    if(!info.streams.includes('video')) throw new Error('Segment has no video.');
+    const input=local(seg.file), still=seg.type==='image';
+    const info=still?null:await probe(input);
+    if(!still && !info.streams.includes('video')) throw new Error('Segment has no video.');
     const duration=Math.min(seg.duration,audioDuration-total);
     if(duration<=0.001) break;
-    if(info.duration+0.15<duration) throw new Error('Video coverage is too short: '+seg.file);
+    if(!still && info.duration+0.15<duration) throw new Error('Video coverage is too short: '+seg.file);
     const dest=path.join(work,'video_'+String(i).padStart(6,'0')+'.mp4');
     const fade=Math.min(0.18,duration/4);
     let filters='scale='+w+':'+h+':force_original_aspect_ratio=increase,crop='+w+':'+h+',setsar=1,fps=30';
@@ -95,7 +96,7 @@ async function renderProject(id,spec,job) {
     if(i===spec.segments.length-1 || spec.segments[i+1].scene!==seg.scene)
       filters+=',fade=t=out:st='+Math.max(0,duration-fade)+':d='+fade;
     filters+=',tpad=stop_mode=clone:stop_duration=0.2';
-    await ff(['-i',input,'-t',String(duration),'-an','-vf',filters,'-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p',dest]);
+    await ff([...(still?['-loop','1']:[]),'-i',input,'-t',String(duration),'-an','-vf',filters,'-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p',dest]);
     clips.push(dest);total+=duration;job.progress=Math.round(10+65*(i+1)/spec.segments.length);
   }
   if(total+0.2<audioDuration) throw new Error('Video coverage does not span the narration.');
@@ -118,15 +119,26 @@ async function renderProject(id,spec,job) {
     labels.push('['+label+']');inputIndex++;
   }
   if(labels.length>1) filters.push(labels.join('')+'amix=inputs='+labels.length+':duration=first:normalize=0[mix]');
+  let videoOptions=['-c:v','copy'],subtitleOptions=[],subtitleMode='none';
+  if(spec.subtitles) {
+    const subtitleFile=local(spec.subtitles);
+    const available=/\bsubtitles\s+V->V/.test(await run('ffmpeg',['-hide_banner','-filters'],dir));
+    if(available) {
+      videoOptions=['-vf','subtitles='+spec.subtitles,'-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p'];
+      subtitleMode='burned';
+    } else {
+      args.push('-i',subtitleFile);
+      subtitleOptions=['-map',inputIndex+':s:0','-c:s','mov_text'];
+      subtitleMode='selectable';
+    }
+  }
   if(filters.length) args.push('-filter_complex',filters.join(';'));
-  const videoOptions=spec.subtitles ? ['-vf','subtitles='+spec.subtitles,'-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p'] : ['-c:v','copy'];
-  if(spec.subtitles) local(spec.subtitles);
-  args.push('-map','0:v:0','-map',labels.length>1?'[mix]':'1:a',...videoOptions,'-c:a','aac','-b:a','192k','-t',String(audioDuration),'-movflags','+faststart');
+  args.push('-map','0:v:0','-map',labels.length>1?'[mix]':'1:a',...subtitleOptions,...videoOptions,'-c:a','aac','-b:a','192k','-t',String(audioDuration),'-movflags','+faststart');
   const output=path.join(dir,'output','final.mp4');
   await ff([...args,output]);
   job.progress=100;
   await fs.rm(work,{recursive:true,force:true});
-  return {output:'output/final.mp4',narration:'output/narration.wav',duration:audioDuration};
+  return {output:'output/final.mp4',narration:'output/narration.wav',duration:audioDuration,subtitleMode};
 }
 async function init() {
   await fs.mkdir(root,{recursive:true,mode:0o700});
@@ -182,12 +194,32 @@ async function init() {
           return res.end(req.method==='HEAD'?undefined:data);
         }
       }
+      if(url.pathname==='/v1/import-download' && req.method==='POST') {
+        const {project,base,source}=await readJson(req);
+        if(!validId(project) || !validId(base) || typeof source!=='string' || !path.isAbsolute(source))
+          throw new Error('Invalid download import.');
+        const downloads=await fs.realpath(path.join(os.homedir(),'Downloads'));
+        const real=await fs.realpath(source);
+        const rel=path.relative(downloads,real);
+        if(!rel || rel.startsWith('..'+path.sep) || rel==='..' || path.isAbsolute(rel))
+          throw new Error('Download must be inside the local Downloads folder.');
+        const ext=path.extname(real).toLowerCase();
+        if(!['.mp3','.wav','.m4a','.ogg','.webm'].includes(ext)) throw new Error('Unsupported audio download.');
+        const stat=await fs.stat(real);
+        if(!stat.isFile() || !stat.size || stat.size>256*1024*1024) throw new Error('Invalid audio download size.');
+        const file='audio/'+base+ext;
+        const target=safeFile('projects/'+project+'/'+file);
+        await atomic(target,await fs.readFile(real));
+        const info=await probe(target);
+        if(!info.streams.includes('audio')) throw new Error('Downloaded file has no audio stream.');
+        return json(res,200,{file,...info});
+      }
       if(url.pathname==='/v1/normalize-audio' && req.method==='POST') {
         const {project,file}=await readJson(req);
-        if(!validId(project) || typeof file!=='string' || !/^audio\/[a-zA-Z0-9_-]+\.(mp3|wav)$/i.test(file))
+        if(!validId(project) || typeof file!=='string' || !/^audio\/[a-zA-Z0-9_-]+\.(mp3|wav|m4a|ogg|webm)$/i.test(file))
           throw new Error('Invalid audio file.');
         const input=safeFile('projects/'+project+'/'+file);
-        const output=file.replace(/\.(mp3|wav)$/i,'.wav');
+        const output=file.replace(/\.(mp3|wav|m4a|ogg|webm)$/i,'.wav');
         const target=safeFile('projects/'+project+'/'+output);
         if(input!==target) {
           const tmp=target+'.tmp.wav';
@@ -213,7 +245,7 @@ async function init() {
         const result=await response.json();
         if(result.stop_reason==='max_tokens') throw new Error('Claude output was truncated. Increase max tokens or shorten the story.');
         const text=(result.content || []).filter(c=>c.type==='text').map(c=>c.text).join('\n');
-        if(data.project && validId(data.project) && ['story','scenes'].includes(data.task))
+        if(data.project && validId(data.project) && ['story','scenes','visuals'].includes(data.task))
           await atomic(safeFile('projects/'+data.project+'/assets/'+data.task+'-response.txt'),text);
         return json(res,200,{text});
       }

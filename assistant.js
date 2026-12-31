@@ -1,6 +1,6 @@
 (() => {
-  if (window.__flowStudioAssistant) return;
-  window.__flowStudioAssistant = true;
+  if (window.__flowStudioAssistantVersion === 'version-guard-10') return;
+  window.__flowStudioAssistantVersion = 'version-guard-10';
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let stopRequested = false;
@@ -209,6 +209,8 @@
         await sleep(1500);
         const nowText = getLastAssistantText(site);
         const busy = isStreaming(site);
+        if(site==='claude' && nowText!==beforeText && /^you stopped claude['’]s response[.!]?$/i.test(nowText.trim()))
+          throw new Error('Claude response was stopped. Resume to request it again.');
         if (nowText && nowText !== beforeText) {
           if (nowText !== lastText) {
             lastText = nowText;
@@ -216,7 +218,7 @@
           } else if (!busy && Date.now() - stableAt >= 3500) {
             const resultText=(task==='script' || task==='story') ? (getLastMarkdown(site) || nowText) : nowText;
             report(`Captured ${site} response for ${task}.`, { finished: true });
-            if(['story','scenes'].includes(task)) {
+            if(['story','scenes','visuals'].includes(task)) {
               const saved=await chrome.runtime.sendMessage({type:'storeTextResponse',task,text:resultText,projectId});
               if(!saved?.ok) throw new Error(saved?.error || 'Could not save writer response.');
             }
@@ -233,8 +235,245 @@
     }
   }
 
+  const editorText=el=>!el?'':('value' in el?el.value:(el.innerText || el.textContent || ''));
+  const normalizedEditorText=s=>String(s || '').replace(/[\u200B\uFEFF]/g,'').replace(/\s+/g,' ').trim();
+  function narrationMatches(actual,expected) {
+    const shown=normalizedEditorText(actual), wanted=normalizedEditorText(expected);
+    if(shown===wanted) return true;
+    // ElevenLabs embeds speaker controls inside the Tiptap editing host.
+    // Ignore them only when the remaining narration matches in full.
+    const index=shown.indexOf(wanted);
+    if(index<0 || !wanted) return false;
+    const prefix=shown.slice(0,index).trim(), suffix=shown.slice(index+wanted.length).trim();
+    const speakerHeader=!prefix || /^.{0,160}Type your text with audio tags like \[laughs\] to turn into expressive speech(?:\.\.\.|…)?$/i.test(prefix);
+    const speakerFooter=!suffix || /^Add speaker$/i.test(suffix);
+    return speakerHeader && speakerFooter;
+  }
+  function audioEditors() {
+    return [...document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]')]
+      .filter(el=>isVisible(el) && !el.disabled &&
+        (el.tagName==='TEXTAREA' || el.isContentEditable || el.tagName==='INPUT'));
+  }
+  function focusedEditor(fallback) {
+    const active=document.activeElement;
+    if(active && (active.tagName==='TEXTAREA' || active.tagName==='INPUT' || active.isContentEditable)) return active;
+    return fallback;
+  }
+  function selectEditorContents(box) {
+    box.focus();
+    if(box.tagName==='TEXTAREA' || box.tagName==='INPUT') {box.select();return;}
+    const range=document.createRange();
+    range.selectNodeContents(box);
+    const selection=window.getSelection();
+    selection.removeAllRanges();selection.addRange(range);
+  }
+  async function typeCompleteAudioText(box,text,projectId,outputPath) {
+    const expected=normalizedEditorText(text);
+    await moveAndClick(box);
+    let editor=focusedEditor(box);
+    selectEditorContents(editor);
+    await sleep(100);
+    if(editor.tagName==='TEXTAREA' || editor.tagName==='INPUT') {
+      typeInto(editor,expected);
+    } else {
+      const response=await chrome.runtime.sendMessage({type:'trustedType',text:expected});
+      if(!response?.ok) throw new Error(response?.error || 'Could not type into ElevenLabs.');
+    }
+    await sleep(700);
+    let match=audioEditors().find(el=>narrationMatches(editorText(el),expected));
+    if(match) return match;
+    // Use the actual focused editing host for the fallback, not a wrapper selected by size.
+    editor=focusedEditor(editor.isConnected?editor:box);
+    if(editor?.isConnected && editor.isContentEditable) {
+      selectEditorContents(editor);
+      document.execCommand('insertText',false,expected);
+      await sleep(700);
+      match=audioEditors().find(el=>narrationMatches(editorText(el),expected));
+      if(match) return match;
+    }
+    const candidates=audioEditors().map(el=>({
+      tag:el.tagName,role:el.getAttribute('role'),className:String(el.className).slice(0,160),
+      focused:el===document.activeElement,text:normalizedEditorText(editorText(el)).slice(0,12000)
+    }));
+    if(projectId && outputPath) {
+      await chrome.runtime.sendMessage({type:'audioEditorDiagnostic',projectId,
+        base:outputPath.split('/').pop(),expected,candidates}).catch(()=>{});
+    }
+    const actual=normalizedEditorText(editorText(editor));
+    throw new Error('ElevenLabs editor contains '+actual.length+' of '+expected.length+
+      ' expected characters. Nothing was submitted. Editor details saved to the project assets.');
+  }
+
+  function fingerprint(value) {
+    let hash=2166136261;
+    for(const c of String(value)) {hash^=c.charCodeAt(0);hash=Math.imul(hash,16777619);}
+    return (hash>>>0).toString(16);
+  }
+  function versionEntries() {
+    const entries=[];
+    for(const button of document.querySelectorAll('button, a[download], [role="button"]')) {
+      if(!isVisible(button)) continue;
+      const label=[button.getAttribute('aria-label'),button.getAttribute('title'),button.getAttribute('download'),button.textContent]
+        .filter(Boolean).join(' ');
+      if(!/download/i.test(label)) continue;
+      let parent=button.parentElement,card=null,number=null;
+      for(let i=0;i<6 && parent;i++,parent=parent.parentElement) {
+        const text=parent.innerText || '';
+        const versions=[...text.matchAll(/\bVersion\s+(\d+)\b/gi)];
+        if(text.length>=1200 || versions.length>1) break;
+        if(versions.length===1) {card=parent;number=Number(versions[0][1]);}
+      }
+      if(!card || entries.some(e=>e.number===number)) continue;
+      const refs=[...card.querySelectorAll('audio, source, a[href], [data-generation-id], [data-id], svg path[d], svg rect, svg polyline, [style*="height"]')]
+        .flatMap(el=>[el.currentSrc,el.src,el.getAttribute('href'),el.getAttribute('data-generation-id'),el.getAttribute('data-id'),
+          el.getAttribute('d'),el.getAttribute('points'),el.getAttribute('x'),el.getAttribute('y'),
+          el.getAttribute('width'),el.getAttribute('height'),el.style?.height])
+        .filter(Boolean).join('|');
+      entries.push({number,button,card,signature:refs?fingerprint(refs):null});
+    }
+    return entries;
+  }
+  function playerSignature() {
+    const sources=[...document.querySelectorAll('audio')].map(a=>a.currentSrc || a.src).filter(Boolean);
+    return sources.length?fingerprint(sources.join('|')):null;
+  }
+  function generationBusy(button) {
+    if(button?.isConnected && button.disabled) return true;
+    return [...document.querySelectorAll('button, [role="button"], [role="progressbar"], [aria-busy="true"]')]
+      .some(el=>isVisible(el) && (el.getAttribute('aria-busy')==='true' ||
+        el.getAttribute('role')==='progressbar' ||
+        /generating speech|generating\.\.\.|cancel generation|stop generation/i.test((el.getAttribute('aria-label') || '')+' '+(el.textContent || ''))));
+  }
+  async function saveVersionMarker(projectId,outputPath,marker) {
+    const result=await chrome.runtime.sendMessage({type:'saveAudioVersionMarker',projectId,
+      base:outputPath.split('/').pop(),marker});
+    if(!result?.ok) throw new Error(result?.error || 'Could not save the generation marker.');
+  }
+  async function waitForNewVersion(marker,reference=null,button=null,timeout=240000) {
+    const before=new Set(marker.before || []), signatures=marker.signatures || {};
+    const deadline=Date.now()+timeout;
+    let busySeen=false,heartbeat=Date.now(),stableNumber=null,stableAt=0;
+    while(Date.now()<deadline) {
+      if(stopRequested) throw new Error('Stopped while waiting for ElevenLabs.');
+      const busy=generationBusy(button);
+      if(busy) busySeen=true;
+      const alert=[...document.querySelectorAll('[role="alert"]')].find(el=>isVisible(el) &&
+        /generation failed|could not generate|rate limit|insufficient credits/i.test(el.innerText || ''));
+      if(alert) throw new Error('ElevenLabs reported a generation error. Check the site before retrying.');
+      const entries=versionEntries();
+      const added=entries.filter(e=>!before.has(e.number) ||
+        (busySeen && e.signature && signatures[e.number] && e.signature!==signatures[e.number]));
+      // Some editors reuse version numbers. Require both a completed busy cycle
+      // and a changed player before accepting a replaced version card.
+      if(!added.length && busySeen && !busy && reference && marker.player &&
+        playerSignature() && playerSignature()!==marker.player) {
+        const replaced=entries.filter(e=>reference.get(e.number)!==e.card);
+        const selected=entries.filter(e=>e.card.querySelector(
+          '[aria-current="true"], button[aria-label*="Pause" i], button[aria-label*="Selected" i]'));
+        // Do not guess among several old versions when the site reuses card nodes.
+        if(replaced.length===1) added.push(replaced[0]);
+        else if(selected.length===1) added.push(selected[0]);
+        else if(entries.length===1) added.push(entries[0]);
+      }
+      const newest=added.length?Math.max(...added.map(e=>e.number)):null;
+      if(!busy && newest!==null) {
+        if(newest!==stableNumber) {stableNumber=newest;stableAt=Date.now();}
+        else if(Date.now()-stableAt>=3000) return newest;
+      } else {stableNumber=null;stableAt=0;}
+      if(Date.now()-heartbeat>=15000) {
+        report('Still waiting for a new ElevenLabs version'+(busy?' (generating)':' (no confirmed version yet)')+'.');
+        heartbeat=Date.now();
+      }
+      await sleep(750);
+    }
+    throw new Error('No new ElevenLabs version was confirmed. Existing versions were left untouched.');
+  }
+  async function downloadAudioVersion(projectId,outputPath,number) {
+    if(!projectId || !outputPath || !Number.isInteger(number)) throw new Error('No verified version to download.');
+    // A version card can appear while the site is still generating. Wait for
+    // the generation controls and the card's download control to settle.
+    let entry=null, readyAt=0;
+    const readyDeadline=Date.now()+240000;
+    report('Waiting for ElevenLabs version '+number+' to finish before downloading...');
+    while(Date.now()<readyDeadline) {
+      if(stopRequested) throw new Error('Stopped while waiting for ElevenLabs.');
+      entry=versionEntries().find(e=>e.number===number);
+      const disabled=entry && (entry.button.disabled || entry.button.getAttribute('aria-disabled')==='true');
+      const play=entry && [...entry.card.querySelectorAll('button, [role="button"]')].find(b=>
+        /\bplay\b/i.test([b.getAttribute('aria-label'),b.getAttribute('title'),b.textContent].filter(Boolean).join(' ')));
+      if(entry && !disabled && !play?.disabled && !generationBusy(null)) {
+        if(!readyAt) readyAt=Date.now();
+        if(Date.now()-readyAt>=3000) break;
+      } else readyAt=0;
+      await sleep(750);
+    }
+    if(!entry || !readyAt || Date.now()>=readyDeadline) throw new Error('ElevenLabs version '+number+' did not become ready.');
+    const base=outputPath.split('/').pop(), started=Date.now();
+    report('Downloading verified ElevenLabs version '+number+'...');
+    // Click the actual card control. A coordinate click can land on another
+    // control while the page scrolls or the version list is re-rendered.
+    entry.button.scrollIntoView({behavior:'instant',block:'center'});
+    const rect=entry.button.getBoundingClientRect(), cursor=ensureCursor();
+    cursor.style.left=(rect.left+rect.width/2)+'px';
+    cursor.style.top=(rect.top+rect.height/2)+'px';
+    await sleep(450);
+    const target=versionEntries().find(e=>e.number===number)?.button;
+    if(!target || target.disabled || target.getAttribute('aria-disabled')==='true' || generationBusy(null))
+      throw new Error('The ElevenLabs version changed before download. Resume after generation finishes.');
+    if(typeof target.click==='function') target.click();
+    else target.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
+    const deadline=Date.now()+240000;
+    let found=false, heartbeat=Date.now();
+    while(Date.now()<deadline) {
+      await sleep(1500);
+      const result=await chrome.runtime.sendMessage({type:'collectAudioDownload',projectId,base,started});
+      if(!result?.ok) throw new Error(result?.error || 'Could not import the audio download.');
+      if(!result.pending && result.localPath) return {ok:true,localPath:result.localPath};
+      found=found || result.found;
+      if(Date.now()-heartbeat>=15000) {
+        report(found?'Waiting for the Chrome audio download to finish...':'Waiting for Chrome to start the ElevenLabs download...');
+        heartbeat=Date.now();
+      }
+      if(!found && Date.now()-started>=20000)
+        throw new Error('ElevenLabs download did not start after clicking version '+number+'. Check the version’s Download button and Chrome Downloads before retrying.');
+    }
+    throw new Error('No completed ElevenLabs download was detected. Check Chrome Downloads.');
+  }
+  async function recoverSelectedVersion(text,outputPath,projectId,number) {
+    try {
+      if(!Number.isInteger(number) || number<1) throw new Error('Enter the visible version number.');
+      const {studioControls={}}=await chrome.storage.local.get(['studioControls']);
+      const cfg=studioControls.elevenlabs || {};
+      const box=(cfg.prompt && document.querySelector(cfg.prompt.selector)) || autoFindPrompt('elevenlabs');
+      if(!narrationMatches(editorText(box),text)) throw new Error('The ElevenLabs text does not match this chunk.');
+      if(!versionEntries().some(e=>e.number===number)) throw new Error('That version is not visible in ElevenLabs.');
+      await saveVersionMarker(projectId,outputPath,{completedVersion:number,verifiedAt:Date.now(),manuallySelected:true});
+      return await downloadAudioVersion(projectId,outputPath,number);
+    } catch(e) {return {ok:false,error:e.message};}
+    finally {removeCursor();}
+  }
+  async function recoverElevenLabsAudio(text,outputPath,projectId,marker) {
+    try {
+      const {studioControls={}}=await chrome.storage.local.get(['studioControls']);
+      const cfg=studioControls.elevenlabs || {};
+      const box=(cfg.prompt && document.querySelector(cfg.prompt.selector)) || autoFindPrompt('elevenlabs');
+      const shown=normalizedEditorText(editorText(box)), expected=normalizedEditorText(text);
+      if(!narrationMatches(shown,expected))
+        throw new Error('Current ElevenLabs text does not match this chunk.');
+      if(!marker) throw new Error('This older attempt has no verified version marker. Review it and reset this chunk if needed.');
+      let number=marker.completedVersion;
+      if(!Number.isInteger(number)) {
+        number=await waitForNewVersion(marker,null,null,15000);
+        await saveVersionMarker(projectId,outputPath,{...marker,completedVersion:number,verifiedAt:Date.now()});
+      }
+      return await downloadAudioVersion(projectId,outputPath,number);
+    } catch(e) {return {ok:false,error:e.message};}
+    finally {removeCursor();}
+  }
+
   async function runElevenLabs(text, title, chunkIndex, sceneNumber, outputPath, voiceLabel, projectId) {
     stopRequested = false;
+    let submitted=false;
     try {
       const { studioControls = {} } = await chrome.storage.local.get(['studioControls']);
       const cfg = studioControls.elevenlabs || {};
@@ -246,53 +485,27 @@
       const box = (cfg.prompt && document.querySelector(cfg.prompt.selector)) || autoFindPrompt('elevenlabs');
       if (!box) throw new Error('ElevenLabs text box not found on this page.');
 
-      const seenAudio = new Set([...document.querySelectorAll('audio')].map((a) => a.currentSrc || a.src).filter(Boolean));
       report(`Sending chunk ${chunkIndex} to ElevenLabs...`);
-      await moveAndClick(box);
-      typeInto(box, text);
-      await sleep(500);
-      const btn = (cfg.button && document.querySelector(cfg.button.selector)) || autoFindButton('elevenlabs', box);
+      const verifiedBox=await typeCompleteAudioText(box,text,projectId,outputPath);
+      const btn = (cfg.button && document.querySelector(cfg.button.selector)) || autoFindButton('elevenlabs', verifiedBox);
       if (!btn) throw new Error('ElevenLabs Generate button not found on this page.');
+      const existing=versionEntries();
+      const reference=new Map(existing.map(e=>[e.number,e.card]));
+      const marker={before:existing.map(e=>e.number),
+        signatures:Object.fromEntries(existing.map(e=>[e.number,e.signature])),
+        player:playerSignature(),startedAt:Date.now()};
+      await saveVersionMarker(projectId,outputPath,marker);
+      submitted=true;
       await moveAndClick(btn);
-
-      report(`Waiting for ElevenLabs audio chunk ${chunkIndex}...`);
-      const start = Date.now();
-      while (Date.now() - start < 240000) {
-        if (stopRequested) { report('Stopped.', { finished: true }); return { ok: false, error: 'Stopped' }; }
-        await sleep(1500);
-        const audios = [...document.querySelectorAll('audio')];
-        const fresh = audios.find((a) => {
-          const s = a.currentSrc || a.src;
-          return s && !seenAudio.has(s);
-        });
-        if (fresh) {
-          const url = fresh.currentSrc || fresh.src;
-          const cleanTitle = (title || 'flow_project').replace(/[\\/:*?"<>|]/g, '').trim() || 'flow_project';
-          const fname = `${cleanTitle}/audio/chunk_${String(chunkIndex).padStart(3, '0')}.mp3`;
-          let target = url;
-          try {
-            const blob = await (await fetch(url, { credentials: 'include' })).blob();
-            target = await new Promise((resolve) => {
-              const r = new FileReader();
-              r.onload = () => resolve(r.result);
-              r.readAsDataURL(blob);
-            });
-          } catch {}
-          if (!target.startsWith('data:')) throw new Error('Could not read generated audio.');
-          const stored = await chrome.runtime.sendMessage({ type: 'storeAsset', url: target, project: title, kind: 'audio', index: chunkIndex, text, sceneNumber, outputPath, projectId });
-          if (!stored?.ok) throw new Error(stored?.error || 'Could not store audio.');
-          if(!stored.localPath) {
-            const downloaded = await chrome.runtime.sendMessage({ type: 'download', url: target, filename: fname });
-            if (!downloaded?.ok) throw new Error(downloaded?.error || 'Audio download failed.');
-          }
-          report(`Saved audio: ${fname}`, { audioSaved: fname, finished: true });
-          return { ok: true, localPath:stored.localPath };
-        }
-      }
-      throw new Error('Timed out waiting for ElevenLabs audio element.');
+      report('Waiting for a new ElevenLabs version for chunk '+chunkIndex+'...');
+      const number=await waitForNewVersion(marker,reference,btn,240000);
+      await saveVersionMarker(projectId,outputPath,{...marker,completedVersion:number,verifiedAt:Date.now()});
+      const downloaded=await downloadAudioVersion(projectId,outputPath,number);
+      report('Saved audio: '+downloaded.localPath,{finished:true});
+      return downloaded;
     } catch (e) {
       report(`ElevenLabs error: ${e.message}`, { finished: true });
-      return { ok: false, error: e.message };
+      return { ok: false, error: e.message, submitted };
     } finally {
       removeCursor();
     }
@@ -301,6 +514,14 @@
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === 'studioRunText') {
       runTextTask(msg.site, msg.prompt, msg.task, msg.projectId).then(sendResponse);
+      return true;
+    }
+    if(msg.type==='recoverSelectedVersion') {
+      recoverSelectedVersion(msg.text,msg.outputPath,msg.projectId,msg.number).then(sendResponse);
+      return true;
+    }
+    if(msg.type==='recoverElevenLabsAudio') {
+      recoverElevenLabsAudio(msg.text,msg.outputPath,msg.projectId,msg.marker).then(sendResponse);
       return true;
     }
     if (msg.type === 'studioRunAudio') {

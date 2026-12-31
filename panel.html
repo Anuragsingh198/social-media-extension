@@ -240,27 +240,46 @@
         <div><label for="studioRatio">Aspect ratio</label><select id="studioRatio"><option>16:9</option><option>9:16</option><option>1:1</option></select></div>
         <div><label for="clipSeconds">Expected Flow clip length (seconds)</label><input type="number" id="clipSeconds" min="1" max="60" value="8"></div>
       </div>
+      <div class="grid2" style="margin-top:8px;">
+        <div><label for="visualMode">Visuals</label><select id="visualMode"><option value="image">Images</option><option value="video">Video</option><option value="mixed">Mixed</option></select></div>
+        <div><label for="visualSeconds">Target seconds per visual</label><input type="number" id="visualSeconds" min="2" max="60" value="6"></div>
+      </div>
       <details style="margin-top:8px;">
         <summary>Voice and generation settings</summary>
         <label for="voiceId">ElevenLabs voice ID (API mode)</label><input type="text" id="voiceId" placeholder="Voice ID">
         <label for="voiceLabel">Browser voice label (optional verification)</label><input type="text" id="voiceLabel" placeholder="Selected voice name">
         <label for="voiceSettings">Voice settings JSON (API mode)</label><textarea id="voiceSettings" style="height:60px">{"stability":0.5,"similarity_boost":0.75}</textarea>
         <label for="retryCount">Rate-limit / connection retries</label><input type="number" id="retryCount" min="0" max="5" value="2">
-        <label><input type="checkbox" id="burnSubtitles" checked> Burn synchronized subtitles</label>
+        <label><input type="checkbox" id="burnSubtitles" checked> Include synchronized subtitles</label>
         <label><input type="checkbox" id="reuseCharacters"> Reuse saved character and style references</label>
         <button id="btnSaveSettings">Save project settings</button>
       </details>
       <div class="row" style="margin-top:8px;"><button id="btnRunAll" class="primary">Run / resume project</button></div>
       <div class="row" style="margin-top:6px;"><button id="btnPause">Pause</button><button id="btnStop">Stop</button></div>
       <div class="hint" id="mediaStatus">Ready.</div>
-      <label for="retryId">Retry interrupted item ID</label><input type="text" id="retryId" placeholder="story, scenes, chunk_001, scene_001_part_001">
-      <button id="btnRetry">Reset item for retry</button>
+      <details style="margin-top:8px;" id="visualReview">
+        <summary>Visual timeline</summary>
+        <div class="hint">Generated visuals in narration order.</div>
+        <div id="visualRows"></div>
+      </details>
+      <details style="margin-top:8px;">
+        <summary>Recovery options</summary>
+        <label for="retryId">Interrupted item ID</label><input type="text" id="retryId" placeholder="chunk_001">
+        <button id="btnRetry">Reset item for retry</button>
+        <label for="recoveryAudio">Existing ElevenLabs audio file</label>
+        <input type="file" id="recoveryAudio" accept="audio/*,.mp3,.wav,.m4a,.ogg,.webm">
+        <button id="btnImportAudio">Import for this chunk</button>
+        <label for="versionNumber">ElevenLabs version number for this chunk</label>
+        <input type="number" id="versionNumber" min="1" placeholder="Version number">
+        <button id="btnRecoverVersion">Download selected version</button>
+      </details>
     </div>
     <div class="card">
       <details>
         <summary>Editable master prompts</summary>
         <label for="storyPrompt">Story generation</label><textarea id="storyPrompt" class="tall"></textarea>
         <label for="scenePrompt">Scene and chunk generation</label><textarea id="scenePrompt" class="tall"></textarea>
+        <label for="visualPrompt">Visual shot generation</label><textarea id="visualPrompt" class="tall"></textarea>
         <button id="btnSavePrompts">Save master prompts</button>
       </details>
     </div>
@@ -287,7 +306,9 @@
   <script src="media-store.js"></script>
   <script src="media-render.js"></script>
   <script src="studio-timing.js"></script>
+  <script src="visual-plan.js"></script>
   <script src="panel.js"></script>
+  <script src="json-repair.js"></script>
   <script src="pipeline.js"></script>
 </body>
 </html>
