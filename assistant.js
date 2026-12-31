@@ -182,7 +182,7 @@
     return false;
   }
 
-  async function runTextTask(site, promptText, task) {
+  async function runTextTask(site, promptText, task, projectId) {
     stopRequested = false;
     try {
       const { studioControls = {} } = await chrome.storage.local.get(['studioControls']);
@@ -205,7 +205,7 @@
       let stableAt = 0;
 
       while (Date.now() - start < 240000) {
-        if (stopRequested) return report('Stopped.', { finished: true });
+        if (stopRequested) { report('Stopped.', { finished: true }); return {ok:false,error:'Stopped'}; }
         await sleep(1500);
         const nowText = getLastAssistantText(site);
         const busy = isStreaming(site);
@@ -214,28 +214,35 @@
             lastText = nowText;
             stableAt = Date.now();
           } else if (!busy && Date.now() - stableAt >= 3500) {
-            report(`Captured ${site} response for ${task}.`, { task, resultText: task==='script' ? (getLastMarkdown(site) || nowText) : nowText, finished: true });
-            return;
+            const resultText=(task==='script' || task==='story') ? (getLastMarkdown(site) || nowText) : nowText;
+            report(`Captured ${site} response for ${task}.`, { finished: true });
+            if(['story','scenes'].includes(task)) {
+              const saved=await chrome.runtime.sendMessage({type:'storeTextResponse',task,text:resultText,projectId});
+              if(!saved?.ok) throw new Error(saved?.error || 'Could not save writer response.');
+            }
+            return {ok:true,resultText};
           }
         }
       }
-      if (lastText && lastText !== beforeText) {
-        report(`Captured ${site} response (timeout reached).`, { task, resultText: task==='script' ? (getLastMarkdown(site) || lastText) : lastText, finished: true });
-      } else {
-        throw new Error(`Timed out waiting for ${site} response.`);
-      }
+      throw new Error(`${site} response did not finish within the time limit.`);
     } catch (e) {
       report(`Studio error: ${e.message}`, { finished: true });
+      return {ok:false,error:e.message};
     } finally {
       removeCursor();
     }
   }
 
-  async function runElevenLabs(text, title, chunkIndex) {
+  async function runElevenLabs(text, title, chunkIndex, sceneNumber, outputPath, voiceLabel, projectId) {
     stopRequested = false;
     try {
       const { studioControls = {} } = await chrome.storage.local.get(['studioControls']);
       const cfg = studioControls.elevenlabs || {};
+      if(voiceLabel) {
+        const selected=[...document.querySelectorAll('button, [role="combobox"], [aria-selected="true"]')]
+          .some(el=>isVisible(el) && (el.textContent || '').toLowerCase().includes(voiceLabel.toLowerCase()));
+        if(!selected) throw new Error('Select the configured voice in ElevenLabs before retrying.');
+      }
       const box = (cfg.prompt && document.querySelector(cfg.prompt.selector)) || autoFindPrompt('elevenlabs');
       if (!box) throw new Error('ElevenLabs text box not found on this page.');
 
@@ -272,12 +279,14 @@
             });
           } catch {}
           if (!target.startsWith('data:')) throw new Error('Could not read generated audio.');
-          const stored = await chrome.runtime.sendMessage({ type: 'storeAsset', url: target, project: title, kind: 'audio', index: chunkIndex, text });
+          const stored = await chrome.runtime.sendMessage({ type: 'storeAsset', url: target, project: title, kind: 'audio', index: chunkIndex, text, sceneNumber, outputPath, projectId });
           if (!stored?.ok) throw new Error(stored?.error || 'Could not store audio.');
-          const downloaded = await chrome.runtime.sendMessage({ type: 'download', url: target, filename: fname });
-          if (!downloaded?.ok) throw new Error(downloaded?.error || 'Audio download failed.');
+          if(!stored.localPath) {
+            const downloaded = await chrome.runtime.sendMessage({ type: 'download', url: target, filename: fname });
+            if (!downloaded?.ok) throw new Error(downloaded?.error || 'Audio download failed.');
+          }
           report(`Saved audio: ${fname}`, { audioSaved: fname, finished: true });
-          return { ok: true };
+          return { ok: true, localPath:stored.localPath };
         }
       }
       throw new Error('Timed out waiting for ElevenLabs audio element.');
@@ -290,9 +299,12 @@
   }
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (msg.type === 'studioRunText') runTextTask(msg.site, msg.prompt, msg.task);
+    if (msg.type === 'studioRunText') {
+      runTextTask(msg.site, msg.prompt, msg.task, msg.projectId).then(sendResponse);
+      return true;
+    }
     if (msg.type === 'studioRunAudio') {
-      runElevenLabs(msg.text, msg.title, msg.chunkIndex).then(sendResponse);
+      runElevenLabs(msg.text, msg.title, msg.chunkIndex, msg.sceneNumber, msg.outputPath, msg.voiceLabel, msg.projectId).then(sendResponse);
       return true;
     }
     if (msg.type === 'studioStop') stopRequested = true;

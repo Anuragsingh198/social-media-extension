@@ -1,4 +1,4 @@
-importScripts('media-store.js');
+importScripts('media-store.js','companion-client.js');
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
 
 async function trustedClick(tabId, x, y) {
@@ -31,12 +31,34 @@ async function trustedClick(tabId, x, y) {
 
 // Downloads & trusted clicks are done here because content scripts cannot use chrome.downloads or chrome.debugger.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if(msg.type==='storeTextResponse') {
+    (async()=>{
+      try {
+        const {activeCompanionProject}=await chrome.storage.local.get('activeCompanionProject');
+        const id=msg.projectId || activeCompanionProject?.id;
+        if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(id || '') || !['story','scenes'].includes(msg.task)) throw new Error('No active project.');
+        await Companion.write('projects/'+id+'/assets/'+msg.task+'-response.txt',msg.text);
+        sendResponse({ok:true});
+      } catch(e) {sendResponse({ok:false,error:e.message});}
+    })();
+    return true;
+  }
   if (msg.type === 'storeAsset') {
     (async () => {
       try {
         const blob = await (await fetch(msg.url)).blob();
-        await FlowMediaStore.put({ project: msg.project, kind: msg.kind, index: msg.index, text: msg.text, blob });
-        sendResponse({ ok: true });
+        let localPath;
+        if(msg.outputPath) {
+          const {activeCompanionProject}=await chrome.storage.local.get('activeCompanionProject');
+          const id=msg.projectId || (activeCompanionProject?.title===msg.project ? activeCompanionProject.id : null);
+          if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(id || '')) throw new Error('No active local project.');
+          const ext=msg.kind==='audio' ? (blob.type.includes('wav')?'wav':'mp3') :
+            (blob.type.includes('webm')?'webm':blob.type.includes('quicktime')?'mov':'mp4');
+          localPath='projects/'+id+'/'+msg.outputPath+'.'+ext;
+          await Companion.put(localPath,blob);
+        }
+        await FlowMediaStore.put({ project: msg.project, kind: msg.kind, index: msg.index, text: msg.text, sceneNumber: msg.sceneNumber, localPath, blob });
+        sendResponse({ ok: true, localPath });
       } catch (e) { sendResponse({ ok: false, error: e.message }); }
     })();
     return true;

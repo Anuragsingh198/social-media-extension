@@ -244,7 +244,7 @@
     return clean || fallback;
   }
 
-  async function save(url, baseName, kind, project, index) {
+  async function save(url, baseName, kind, project, index, outputPath, projectId) {
     let target = url;
     let ext = kind === 'video' ? 'mp4' : 'png';
     try {
@@ -274,11 +274,21 @@
         reader.readAsDataURL(blob);
       });
     }
-    const stored = await chrome.runtime.sendMessage({ type: 'storeAsset', url: target, project, kind, index });
+    const stored = await chrome.runtime.sendMessage({ type: 'storeAsset', url: target, project, kind, index, outputPath, projectId });
     if (!stored?.ok) throw new Error(stored?.error || 'Could not store media.');
+    if(stored.localPath) return stored.localPath;
     const dl = await chrome.runtime.sendMessage({ type: 'download', url: target, filename: `${baseName}.${ext}` });
     if (!dl || !dl.ok) throw new Error(dl ? dl.error : 'download failed');
     return `${baseName}.${ext}`;
+  }
+
+  async function selectVideoMode() {
+    const controls=[...document.querySelectorAll('button, [role="tab"], [role="button"]')].filter(isVisible);
+    const video=controls.find(el=>/^video(?:\s+mode)?$/i.test((el.getAttribute('aria-label') || el.textContent || '').trim()));
+    if(!video) throw new Error('Select Video mode in Flow, then retry after checking the site.');
+    const selected=video.getAttribute('aria-selected')==='true' || video.getAttribute('aria-pressed')==='true' ||
+      video.getAttribute('data-state')==='active';
+    if(!selected) {await moveAndClick(video);await sleep(700);}
   }
 
   // ---------- main loop: one scene at a time with dynamic wait & auto-retry ----------
@@ -286,6 +296,10 @@
     running = true;
     stopRequested = false;
     const { prompt, button } = await chrome.storage.local.get(['prompt', 'button']);
+    if(opts.requireVideoMode) {
+      try {await selectVideoMode();}
+      catch(e) {report('Stopped: '+e.message,{finished:true,success:false});running=false;removeCursor();return;}
+    }
     const seen = new Set(allMedia().map((m) => m.url));
     const done = [];
     const maxRetries = Math.max(0, Number(opts.retries ?? 3));
@@ -333,15 +347,6 @@
           // Mark everything currently on page as seen before clicking Generate
           allMedia().forEach((m) => seen.add(m.url));
           await moveAndClick(btn);
-          // Fallback: if Flow ignores synthetic button click, also send Enter on the prompt box
-          await sleep(400);
-          if (!isGenerating()) {
-            box.focus();
-            const enterOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
-            box.dispatchEvent(new KeyboardEvent('keydown', enterOpts));
-            box.dispatchEvent(new KeyboardEvent('keypress', enterOpts));
-            box.dispatchEvent(new KeyboardEvent('keyup', enterOpts));
-          }
           report(`Clicked Generate for ${name}, waiting...`);
 
           const result = await waitForMedia(seen, opts, expectedType);
@@ -361,7 +366,7 @@
               media.kind
             );
             const fullBase = `${titleFolder}/${typeFolder}/${name}${n ? `_${n + 1}` : ''}`;
-            const savedPath = await save(media.url, fullBase, media.kind, item.title || opts.folder, `${String(item.scene).padStart(6, '0')}_${n}`);
+            const savedPath = await save(media.url, fullBase, media.kind, item.title || opts.folder, `${String(item.scene).padStart(6, '0')}_${n}`, item.outputPath ? item.outputPath+(n?'_variant_'+n:'') : undefined, item.projectId);
             report(`Saved ${savedPath}`);
           }
 
@@ -393,8 +398,12 @@
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === 'start') {
-      if (running) report('Already running.');
-      else run(msg.scenes, msg.opts);
+      if (running) {
+        report('Already running.');
+        sendResponse({ok:false,error:'Flow queue is already running.'});
+        return;
+      }
+      run(msg.scenes, msg.opts);
     }
     if (msg.type === 'stop') { stopRequested = true; report('Stopping...'); }
     sendResponse({ ok: true });

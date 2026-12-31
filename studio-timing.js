@@ -66,18 +66,5 @@ globalThis.StudioTiming = (() => {
     if(!rows.length || rows.some((r,i)=>r.end<=r.start || (i && r.start<rows[i-1].start))) throw new Error('Import valid chronological SRT or VTT subtitles.');
     return rows;
   }
-  function scenes(rows, count=20) {
-    if(rows.length<count) {
-      const start=rows[0].start,end=rows[rows.length-1].end;
-      return Array.from({length:count},(_,i)=>{
-        const a=start+(end-start)*i/count,b=start+(end-start)*(i+1)/count;
-        return {scene:i+1,start:a,end:b,narration:rows.filter(r=>r.end>a && r.start<b).map(r=>r.text).join(' ')};
-      });
-    }
-    return Array.from({length:count},(_,i)=>{
-      const group=rows.slice(Math.floor(i*rows.length/count),Math.floor((i+1)*rows.length/count));
-      return {scene:i+1,start:i===0?0:group[0].start,end:group[group.length-1].end,narration:group.map(r=>r.text).join(' ')};
-    });
-  }
-  return {spoken,split,stamp,align,srt,parse,scenes};
+  return {spoken,split,stamp,align,srt,parse};
 })();

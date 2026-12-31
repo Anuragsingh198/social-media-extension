@@ -223,73 +223,55 @@
   <!-- TAB 2: NO-API-KEY STORY STUDIO -->
   <div id="paneStudio" class="tab-pane">
     <div class="card">
-      <div class="card-title">1. Project Setup</div>
-      <div class="grid2">
-        <div>
-          <label for="studioTitle">Project title (folder)</label>
-          <input type="text" id="studioTitle" placeholder="My Story Video">
-        </div>
-        <div>
-          <label for="studioWriter">Writer tab</label>
-          <select id="studioWriter">
-            <option value="chatgpt">ChatGPT</option>
-            <option value="claude">Claude</option>
-          </select>
-        </div>
-      </div>
-      <div class="row" style="margin-top:6px;"><button id="btnLoadProject">Load local project</button></div>
+      <div class="card-title">1. Local companion</div>
+      <label for="companionToken">Pairing token</label>
+      <input type="text" id="companionToken" placeholder="Token printed by companion/server.js">
+      <div class="row" style="margin-top:6px;"><button id="btnConnect">Connect</button><span id="connectionStatus">Disconnected</span></div>
+    </div>
+    <div class="card">
+      <div class="card-title">2. Project</div>
+      <label for="studioTitle">Project title</label>
+      <input type="text" id="studioTitle" placeholder="My story">
+      <label for="projectSelect" style="margin-top:6px;">Saved project</label>
+      <select id="projectSelect"><option value="">New project</option></select>
+      <label for="studioIdea" style="margin-top:6px;">Story description</label>
+      <textarea id="studioIdea" placeholder="Topic, language, tone, audience and desired length"></textarea>
       <div class="grid2" style="margin-top:6px;">
-        <div>
-          <label for="studioType">Scene type</label>
-          <select id="studioType">
-            <option value="image">Image</option>
-            <option value="video">Video</option>
-          </select>
-        </div>
-        <div>
-          <label for="studioRatio">Aspect ratio</label>
-          <select id="studioRatio">
-            <option value="16:9">16:9</option>
-            <option value="9:16">9:16</option>
-            <option value="1:1">1:1</option>
-          </select>
-        </div>
+        <div><label for="studioRatio">Aspect ratio</label><select id="studioRatio"><option>16:9</option><option>9:16</option><option>1:1</option></select></div>
+        <div><label for="clipSeconds">Expected Flow clip length (seconds)</label><input type="number" id="clipSeconds" min="1" max="60" value="8"></div>
       </div>
+      <details style="margin-top:8px;">
+        <summary>Voice and generation settings</summary>
+        <label for="voiceId">ElevenLabs voice ID (API mode)</label><input type="text" id="voiceId" placeholder="Voice ID">
+        <label for="voiceLabel">Browser voice label (optional verification)</label><input type="text" id="voiceLabel" placeholder="Selected voice name">
+        <label for="voiceSettings">Voice settings JSON (API mode)</label><textarea id="voiceSettings" style="height:60px">{"stability":0.5,"similarity_boost":0.75}</textarea>
+        <label for="retryCount">Rate-limit / connection retries</label><input type="number" id="retryCount" min="0" max="5" value="2">
+        <label><input type="checkbox" id="burnSubtitles" checked> Burn synchronized subtitles</label>
+        <label><input type="checkbox" id="reuseCharacters"> Reuse saved character and style references</label>
+        <button id="btnSaveSettings">Save project settings</button>
+      </details>
+      <div class="row" style="margin-top:8px;"><button id="btnRunAll" class="primary">Run / resume project</button></div>
+      <div class="row" style="margin-top:6px;"><button id="btnPause">Pause</button><button id="btnStop">Stop</button></div>
+      <div class="hint" id="mediaStatus">Ready.</div>
+      <label for="retryId">Retry interrupted item ID</label><input type="text" id="retryId" placeholder="story, scenes, chunk_001, scene_001_part_001">
+      <button id="btnRetry">Reset item for retry</button>
     </div>
-
     <div class="card">
-      <div class="card-title">2. Story &amp; Audio Script</div>
-      <label for="studioIdea">Story description</label>
-      <textarea id="studioIdea" placeholder="Describe your story idea, language, tone, and length..."></textarea>
-      <div class="row" style="margin-top:6px;">
-        <button id="btnGenScript" class="primary">Generate Markdown Script</button>
-        <button id="btnSaveMarkdown">Save .md</button>
-      </div>
-      <label for="studioScript" style="margin-top:8px;">Audio narration script</label>
-      <textarea id="studioScript" placeholder="Markdown script appears here..."></textarea>
-      <div class="row" style="margin-top:6px;">
-        <button id="btnGenAudio" class="success" style="flex:1;">Generate all ElevenLabs audio chunks</button>
-      </div>
+      <details>
+        <summary>Editable master prompts</summary>
+        <label for="storyPrompt">Story generation</label><textarea id="storyPrompt" class="tall"></textarea>
+        <label for="scenePrompt">Scene and chunk generation</label><textarea id="scenePrompt" class="tall"></textarea>
+        <button id="btnSavePrompts">Save master prompts</button>
+      </details>
     </div>
-
     <div class="card">
-      <div class="card-title">3. Transcript → Characters &amp; Scenes</div>
-      <div class="hint">Timestamps are estimated locally from your generated audio and script. You can optionally refine them using <a style="color:#a5b4fc" href="https://esolab.co.jp/en/tools/transcribe/" target="_blank" rel="noreferrer">Esolab’s free Whisper transcriber</a>, then import SRT or VTT.</div>
-      <div class="row" style="margin-top:6px;"><button id="btnMixAudio">Save combined WAV</button></div>
-      <label for="transcriptFile">Import timestamped subtitles</label>
-      <input type="file" id="transcriptFile" accept=".srt,.vtt,.txt">
-      <label for="studioTranscript">Transcript with timestamps</label>
-      <textarea id="studioTranscript" placeholder="Paste ElevenLabs timestamped transcript here..."></textarea>
-      <div class="row" style="margin-top:6px;">
-        <button id="btnGenScenes" class="primary">Generate Scenes JSON</button>
-      </div>
-      <div class="row" style="margin-top:6px;"><button id="btnRunFlow" class="primary">Generate in Google Flow + export</button></div>
-      <div class="row" style="margin-top:6px;"><button id="btnExportVideo" class="primary">Export video with audio</button></div>
-      <div class="hint" id="mediaStatus">Media is stored locally in the extension.</div>
-      <div class="row" style="margin-top:6px;">
-        <button id="btnSendToFlow" class="success" style="flex:1;">Load Flow Queue</button>
-        <button id="btnSaveProject">Save project.json</button>
-      </div>
+      <details>
+        <summary>Optional audio assets</summary>
+        <label for="musicFile">Background music file</label><input type="file" id="musicFile" accept="audio/*">
+        <label for="musicVolume">Music volume (0–0.3)</label><input type="number" id="musicVolume" min="0" max="0.3" step="0.01" value="0.08">
+        <label for="sfxFile">Sound effect at start</label><input type="file" id="sfxFile" accept="audio/*">
+        <button id="btnSaveAssets">Save project audio assets</button>
+      </details>
     </div>
 
     <div class="card">
@@ -301,9 +283,11 @@
     </div>
   </div>
 
+  <script src="companion-client.js"></script>
   <script src="media-store.js"></script>
   <script src="media-render.js"></script>
   <script src="studio-timing.js"></script>
   <script src="panel.js"></script>
+  <script src="pipeline.js"></script>
 </body>
 </html>
