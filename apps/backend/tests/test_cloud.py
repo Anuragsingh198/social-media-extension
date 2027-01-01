@@ -328,6 +328,7 @@ def test_lost_publication_response_is_reconciled_without_a_second_revision(tmp_p
             identity = a.cloud.linked('saved-project')['cloud_id']
             assert metadata.projects[identity]['revision'] == 1
             a.cloud.transport.json = original
+            assert (await a.cloud.load_context('saved-project', key))['source'] == 'mongodb'
             assert (await a.cloud.sync('saved-project', key))['revision'] == 1
             assert metadata.projects[identity]['revision'] == 1
             assert not a.cloud.store.pending('saved-project')

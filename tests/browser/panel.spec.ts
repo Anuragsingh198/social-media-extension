@@ -98,3 +98,20 @@ test('cloud controls report missing backend configuration without altering exist
   await expect(page.locator('#cloudPassword')).toHaveAttribute('type','text');
   expect(h.writes).toEqual([]);expect(h.errors).toEqual([]);
 });
+
+
+test('guide and storage tabs preserve the mounted production form and preview files safely',async({page})=>{
+  const h=await studio(page);
+  await page.locator('#studioIdea').fill('Keep this draft while reading help');
+  await page.getByRole('tab',{name:'How to Use',exact:true}).click();
+  await expect(page.getByText('Story, scenes and narration',{exact:true})).toBeVisible();
+  await page.getByRole('tab',{name:'Local Storage',exact:true}).click();
+  await page.getByRole('button',{name:'Refresh storage',exact:true}).click();
+  await page.getByLabel('Search files').fill('story.md');
+  await expect(page.getByRole('article')).toHaveCount(1);
+  await page.getByRole('button',{name:'Preview',exact:true}).click();
+  await expect(page.locator('pre')).toContainText('# Story');
+  await page.getByRole('tab',{name:'Studio',exact:true}).click();
+  await expect(page.locator('#studioIdea')).toHaveValue('Keep this draft while reading help');
+  expect(h.writes).toEqual([]);expect(h.errors).toEqual([]);
+});

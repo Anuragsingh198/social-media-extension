@@ -85,6 +85,7 @@ export async function studio(page:Page,{locked=false,token=true,pendingAudio=fal
     const reply=(data:unknown,status=200)=>route.fulfill({status,headers,contentType:'application/json',body:JSON.stringify(data)});
     if(method==='OPTIONS') {await route.fulfill({status:204,headers});return;}
     if(url.pathname==='/v1/health') {await reply({ok:true,ffmpeg:true,claudeApi:false,elevenLabsApi:false,cloudSync:true});return;}
+    if(url.pathname==='/v1/storage/inspect') {await reply({project:id,revision:null,location:'local',metadata:{id,title:state.title},metadataSource:'Local checkpoint',files:[...files].filter(([name])=>name.startsWith(prefix)).map(([name,data])=>({path:name.slice(prefix.length),name:name.split('/').pop(),project:id,type:name.endsWith('.md')?'text/markdown':'application/octet-stream',bytes:data.length,local:true,cloud:false,sync:'local-only',tasks:[],created:null,modified:null}))});return;}
     if(url.pathname==='/v1/cloud/status') {await reply({configured:false,mode:'direct',missing:['MONGODB_URI','CLOUDFLARE_R2_ACCOUNT_ID'],linked:false});return;}
     if(url.pathname==='/v1/projects') {await reply([id]);return;}
     if(url.pathname.startsWith('/v1/access/')) {

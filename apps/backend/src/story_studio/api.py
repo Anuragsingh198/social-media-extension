@@ -61,7 +61,7 @@ def create_app(root=None, announce=False):
         if request.method == "PUT":
             match = re.fullmatch(r"/v1/file/projects/([^/]+)/(.+)", path)
             project = match[1] if match else None
-        elif request.method == "POST" and path in ("/v1/import-download", "/v1/normalize-audio", "/v1/claude", "/v1/tts", "/v1/render"):
+        elif request.method == "POST" and path in ("/v1/import-download", "/v1/normalize-audio", "/v1/claude", "/v1/tts", "/v1/render", "/v1/prompts/edit", "/v1/prompts/activate", "/v1/prompts/default", "/v1/prompts/archive"):
             try:
                 data = json.loads(await request.body())
                 project = data.get("project")
@@ -135,7 +135,53 @@ def create_app(root=None, announce=False):
     @app.get("/v1/health")
     async def health():
         return {"ok": True, "ffmpeg": await service.media.health(), "elevenLabsApi": bool(os.getenv("ELEVENLABS_API_KEY")),
-            "claudeApi": bool(os.getenv("ANTHROPIC_API_KEY") and os.getenv("ANTHROPIC_MODEL")), "backendWorkflows": True, "cloudSync": True}
+            "claudeApi": bool(os.getenv("ANTHROPIC_API_KEY") and os.getenv("ANTHROPIC_MODEL")), "backendWorkflows": True, "cloudSync": True, "storageBrowser": True, "contextAuthority": True, "promptVersions": True}
+
+    @app.post('/v1/context/load')
+    async def context_load(request: Request):
+        data = await payload(request)
+        project = data.get('project')
+        key = authorize(request, project)
+        result = await service.cloud.load_context(project, key)
+        # Access records and encryption material never leave the backend.
+        return {'project': project, 'source': result['source'], 'revision': result['revision']}
+
+    @app.post('/v1/prompts/{action}')
+    async def project_prompts(request: Request, action: str):
+        from .storage_browser import redact
+        data = await payload(request)
+        project = data.get('project')
+        key = authorize(request, project, action != 'list')
+        if action == 'list':
+            result = await service.cloud.load_context(project, key)
+            return {'project': project, 'source': result['source'], 'revision': result['revision'],
+                'registry': redact(result['context']['prompts'])}
+        if action not in ('edit', 'activate', 'default', 'archive'):
+            raise ServiceError('Unknown prompt action.', 404)
+        # The middleware may hold a temporary write lease; a running workflow may not edit prompts.
+        if service.workflows.public(project)['active']:
+            raise ServiceError('Stop the project before changing prompts.', 409)
+        active = service.access.active(project)
+        if active and active['owner'] != 'Cloud write':
+            raise ServiceError('Stop the project before changing prompts.', 409)
+        name = service.context.valid_name(data.get('name'))
+        if 'expected' not in data:
+            raise ServiceError('Load the current prompt version before changing it.', 409)
+        if action == 'edit':
+            result = service.context.edit(project, name, data.get('content'), data['expected'])
+        elif action == 'activate':
+            result = service.context.activate(project, name, data.get('version'), data['expected'])
+        elif action == 'default':
+            registry = service.context.import_prompts(project)
+            if name not in registry['defaults']:
+                raise ServiceError('This prompt has no saved default.', 404)
+            result = service.context.edit(project, name, registry['defaults'][name], data['expected'], 'restore-default')
+        else:
+            registry = service.context.import_prompts(project)
+            if registry['prompts'].get(name, {}).get('active') != data['expected']:
+                raise ServiceError('Prompt changed. Refresh before archiving.', 409)
+            result = service.context.archive(project, name)
+        return {'project': project, 'result': result}
 
     @app.post("/v1/workflow/{action}")
     async def workflow_action(request: Request, action: str):
@@ -179,6 +225,43 @@ def create_app(root=None, announce=False):
         if action == "complete":
             return await workflows.complete(project, data.get("executor"), data.get("command"), data.get("ok") is True, data.get("result"), data.get("error"))
         raise ServiceError("Unknown workflow action.", 404)
+
+    @app.post('/v1/storage/inspect')
+    async def storage_inspect(request: Request):
+        from .storage_browser import StorageBrowser
+        data = await payload(request)
+        project = data.get('project')
+        key = authorize(request, project)
+        if data.get('location') not in ('local', 'cloud'):
+            raise ServiceError('Choose local or cloud storage.')
+        return await StorageBrowser(service).inspect(project, key, data['location'])
+
+    @app.post('/v1/storage/cloud-file')
+    async def storage_file(request: Request):
+        from .storage_browser import StorageBrowser
+        data = await payload(request)
+        project = data.get('project')
+        key = authorize(request, project)
+        content = await StorageBrowser(service).cloud_file(project, key, data.get('path'))
+        return Response(content, media_type='application/octet-stream')
+
+    @app.post('/v1/storage/sync-all')
+    async def sync_all(request: Request):
+        data = await payload(request)
+        entries = data.get('projects')
+        if not isinstance(entries, list) or not 0 < len(entries) <= 100:
+            raise ServiceError('Choose up to 100 unlocked projects.')
+        projects, seen = [], set()
+        for entry in entries:
+            project = entry.get('id')
+            if not valid_id(project) or project in seen:
+                raise ServiceError('Invalid or duplicate project.')
+            seen.add(project)
+            key = service.authorize(project, entry.get('session', ''))
+            if not key:
+                raise ServiceError('Protect and unlock each project before Sync All.', 403)
+            projects.append((project, key))
+        return service.cloud.start_bulk(projects)
 
     @app.post('/v1/cloud/{action}')
     async def cloud_action(request: Request, action: str):

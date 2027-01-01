@@ -48,6 +48,19 @@ def validate_snapshot(value):
     for part in parts:
         if part.get('digest') not in refs or refs[part['digest']] != part.get('bytes'):
             raise ServiceError('Manifest references an unregistered object.')
+    if 'context' in value:
+        import base64
+        envelope = value['context']
+        try:
+            if envelope.get('format') != 1 or envelope.get('encoding') != 'zlib-json-aesgcm-v1' or type(envelope.get('bytes')) is not int or not 0 < envelope['bytes'] <= 8*1024*1024:
+                raise ValueError()
+            digest(envelope['sha256'])
+            if not isinstance(envelope['cipher'], str) or len(envelope['cipher']) > 524400:
+                raise ValueError()
+            if not 28 <= len(base64.b64decode(envelope['cipher'], validate=True)) <= 384*1024+28:
+                raise ValueError()
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise ServiceError('Invalid encrypted project context.')
     if len(canonical(value)) > 1024*1024:
         raise ServiceError('Cloud snapshot metadata is too large.')
     return value

@@ -8,6 +8,7 @@ from .repository import SqliteRepository
 from .runtime_lock import RuntimeLock
 from .workflows import Workflows
 from .cloud.client import CloudSync
+from .project_context import ProjectContext
 
 
 class PersistedJob(dict):
@@ -31,6 +32,7 @@ class CompanionService:
         self.jobs, self.job_tasks = {}, {}
         self.sync_errors = {}
         self.repository = SqliteRepository(self.files)
+        self.context = ProjectContext(self)
         self.cloud = CloudSync(self)
         self.workflows = Workflows(self)
         self.runtime_lock = RuntimeLock(self.files.contained(["config", "python-runtime.lock"]))
@@ -69,11 +71,26 @@ class CompanionService:
     def write(self, project, lease, relative, data):
         # This synchronous atomic write has no await between lease validation and commit.
         self.access.check_write(project, lease)
+        if relative == f'projects/{project}/assets/prompt-registry.json':
+            raise ServiceError('Use prompt history controls to preserve immutable versions.', 409)
         if relative == f"projects/{project}/project-state.json":
             self.cloud.writable(project)
+            self.context.before_checkpoint(project, data)
             return self.repository.save_checkpoint(project, data)
+        is_prompt = bool(project and relative.startswith('projects/'+project+'/prompts/') and relative.endswith('.md'))
+        if is_prompt:
+            self.context.valid_name(relative.rsplit('/',1)[-1])
+            if len(data) > 128*1024:
+                raise ServiceError('Prompt content exceeds 128 KiB.')
+            self.context.import_prompts(project)
+            path = self.files.safe_file(relative)
+            active = self.access.active(project)
+            if active and active['owner'] != 'Cloud write' and path.exists() and path.read_bytes() != data:
+                raise ServiceError('Stop the project before changing a generation prompt.', 409)
         result = self.files.write(relative, data)
         self.repository.register_file(project, relative, data)
+        if is_prompt:
+            self.context.import_prompts(project)
         return result
 
     def create_job(self, values):
@@ -83,6 +100,11 @@ class CompanionService:
         return job
 
     async def acquire_lease(self, project, key, allow_offline=False):
+        if self.cloud.transport.configured and key and not self.cloud.linked(project):
+            # Convert an authenticated project only after its media snapshot verifies.
+            await self.cloud.link(project, key)
+        if self.cloud.linked(project):
+            await self.cloud.load_context(project, key)
         self.reserve(project)
         cloud_owned = False
         try:

@@ -93,3 +93,11 @@ Run `node --test tests/*.test.js` for the dynamic-plan and local companion integ
 ## ElevenLabs browser downloads
 
 If the browser cannot read a generated audio URL, the extension uses the generated version’s Download button and imports the completed audio from Chrome’s Downloads folder into the project. On resume it first attempts to recover the current matching version without generating it again. Chrome must download into the local Downloads folder, and the ElevenLabs version must expose a labeled Download button. Check the current version before resuming an interrupted chunk.
+
+### MongoDB context and prompt history
+
+For cloud-linked projects, MongoDB now stores encrypted committed project context and immutable master prompt versions, alongside the verified R2 snapshot. Project loading checks the committed revision and refreshes an unchanged local cache; conflicting local changes are retained for review. With cloud configured, Run migrates an unlocked protected local project before starting browser generation. Startup does not upload existing projects. Keep the original project password for restoration on another device.
+
+Select and unlock a project, open **Prompt History**, then **Load prompt history**. Edit a template and **Save as new version**, **Activate selected version**, or **Restore saved default**. Existing Save master prompts also records versions. Stop production before editing. New submissions retain their master-version references and settings; completed audio/images remain completed, and legacy attempts are not assigned invented history. See [migration details](docs/centralized-storage-plan.md).
+
+Stop any production run, restart `.venv/bin/python companion/server.py` with the same `.env` and storage directory, then reload this unpacked extension to activate the new controls.

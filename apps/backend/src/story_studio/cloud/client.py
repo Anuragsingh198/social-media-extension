@@ -118,15 +118,18 @@ class CloudSync:
         link = await self.check_link(project)
         # Recover an acknowledged publication whose HTTP response/local acknowledgement was lost.
         remote = await self.transport.json('GET', '/projects/'+link['cloud_id'])
-        for row in self.store.pending(project):
-            details = json.loads(row['details'])
-            if remote.get('operation') == row['id'] and remote.get('snapshot') == details['snapshot']:
-                self.store.acknowledge(row, remote['revision'])
+        self.reconcile_committed(project, remote)
         link = self.linked(project)
         request = self.store.lease_request(project, str(uuid.uuid4()))
         lease = await self.transport.json('POST', '/projects/'+link['cloud_id']+'/lease/acquire',
             {'lease': request, 'device': self.service.device, 'revision': link['revision']})
         self.leases[project] = {**lease, 'until': time.monotonic()+60, 'renewed': time.monotonic()}
+
+    def reconcile_committed(self, project, remote):
+        for row in self.store.pending(project):
+            details = json.loads(row['details'])
+            if remote.get('operation') == row['id'] and remote.get('snapshot') == details['snapshot']:
+                self.store.acknowledge(row, remote['revision'])
 
     async def guard(self, project, force=False):
         if not self.linked(project):
@@ -231,10 +234,13 @@ class CloudSync:
         import io
         link = self.linked(project)
         old_cache = json.loads(link['file_cache'])
+        self.service.context.capture(project)
         entries, source = self.inventory(project, old_cache)
         validate_completed_files(json.loads(self.service.repository.checkpoint(project)), entries)
         if source == link['baseline_hash']:
-            return
+            remote = await self.transport.json('GET', '/projects/'+link['cloud_id'])
+            if (remote.get('snapshot') or {}).get('context'):
+                return
         operation = str(uuid.uuid4())
         directory = self.files.contained(['config', 'cloud-spool', operation])
         directory.mkdir(parents=True, mode=0o700)
@@ -256,7 +262,11 @@ class CloudSync:
                     if [after.st_size, after.st_mtime_ns] != entry['stat']:
                         raise ServiceError('Project changed while taking a cloud snapshot. Retry after pausing.', 409)
                 cache[name] = {**entry, 'parts': parts}
-                manifest_files.append({k: v for k, v in cache[name].items() if k != 'stat'})
+                stat = self.files.safe_file('projects/'+project+'/'+name).stat()
+                from datetime import datetime, timezone
+                manifest_files.append({**{k: v for k, v in cache[name].items() if k != 'stat'},
+                    'createdAt': datetime.fromtimestamp(stat.st_birthtime, timezone.utc).isoformat() if hasattr(stat, 'st_birthtime') else None,
+                    'modifiedAt': datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()})
             access = self.service.access.record(project)
             manifest = canonical({'format': 1, 'project': project, 'access': access, 'files': manifest_files})
             if len(manifest) > 16*1024*1024:
@@ -264,7 +274,15 @@ class CloudSync:
             manifest_parts = await self.encrypted_parts(key, link['cloud_id'], '__manifest__', io.BytesIO(manifest), directory, refs)
             if self.inventory(project, cache)[1] != source:
                 raise ServiceError('Project changed during cloud snapshot. Originals are retained.', 409)
-            snapshot = {'format': 1, 'manifest': {'parts': manifest_parts, 'sha256': sha(manifest), 'bytes': len(manifest)}, 'objects': refs}
+            from .context import encode
+            context = self.service.context.capture(project, persist=False)
+            if json.loads(self.files.safe_file('projects/'+project+'/project-state.json').read_bytes()) != context['state'] or self.inventory(project, cache)[1] != source:
+                raise ServiceError('Project context changed during cloud publication. Local files are retained.', 409)
+            context['files'] = manifest_files
+            context['dependencies'] = {'audio': context['state'].get('audio', {}), 'visuals': context['state'].get('video', {}),
+                'assembly': context['documents'].get('assets/assembly.json')}
+            encrypted_context = await encode(self.codec, key, link['cloud_id'], context)
+            snapshot = {'context': encrypted_context, 'format': 1, 'manifest': {'parts': manifest_parts, 'sha256': sha(manifest), 'bytes': len(manifest)}, 'objects': refs}
             self.store.enqueue(operation, project, link['revision'], source, {'snapshot': snapshot, 'cache': cache})
         except BaseException:
             # Incomplete staging never becomes a cloud snapshot.
@@ -340,7 +358,41 @@ class CloudSync:
                 raise ServiceError('Cloud download checksum mismatch. Existing local files were retained.')
             yield await self.codec.transform('open', key, data, cloud, name, index)
 
-    async def restore(self, cloud, password, refresh=False, job=None):
+    async def load_context(self, project, key, migrate=True):
+        if not self.linked(project):
+            return {'source': 'local-only', 'revision': None, 'context': self.service.context.capture(project, persist=False)}
+        link = await self.check_link(project)
+        remote = await self.transport.json('GET', '/projects/'+link['cloud_id'])
+        self.reconcile_committed(project, remote)
+        link = self.linked(project)
+        dirty = self.inventory(project, json.loads(link['file_cache']))[1] != link['baseline_hash']
+        if remote['revision'] != link['revision']:
+            if dirty or self.store.pending(project) or self.service.access.active(project) or project in self.service.access.reservations:
+                raise ServiceError('MongoDB has a newer context and this device has pending work. Both versions are retained; resolve synchronization before resuming.', 409)
+            await self.restore(link['cloud_id'], None, refresh=True, key_override=key)
+            link = self.linked(project)
+            remote = await self.transport.json('GET', '/projects/'+link['cloud_id'])
+            if remote['revision'] != link['revision']:
+                raise ServiceError('Cloud context changed while refreshing. Retry after the other device stops.', 409)
+            dirty = False
+        if not (remote.get('snapshot') or {}).get('context'):
+            if migrate and not self.service.access.active(project) and project not in self.service.access.reservations:
+                await self.sync(project, key)
+                return await self.load_context(project, key, migrate=False)
+            return {'source': 'legacy-cache', 'revision': link['revision'], 'context': self.service.context.capture(project, persist=False)}
+        from .context import decode
+        context = await decode(self.codec, key, link['cloud_id'], remote['snapshot']['context'])
+        if context['project'] != project:
+            raise ServiceError('MongoDB context project identity mismatch.')
+        if dirty and remote['revision'] == link['revision']:
+            return {'source': 'local-pending', 'revision': link['revision'], 'context': self.service.context.capture(project, persist=False)}
+        if json.loads(self.service.repository.checkpoint(project)) != context['state']:
+            raise ServiceError('MongoDB context and the verified local checkpoint disagree. Review synchronization before resuming.', 409)
+        # These files are a compatibility cache of the immutable MongoDB prompt versions.
+        self.service.context.verify_prompts(project, context)
+        return {'source': 'mongodb', 'revision': remote['revision'], 'context': context}
+
+    async def restore(self, cloud, password, refresh=False, job=None, key_override=None):
         cloud_id(cloud)
         remote = await self.transport.json('GET', '/projects/'+cloud)
         account = await self.identity()
@@ -348,7 +400,12 @@ class CloudSync:
         project = remote.get('local_id')
         if not valid_id(project) or not remote.get('snapshot'):
             raise ServiceError('Cloud snapshot is not ready for restore.')
-        key, verifier = await asyncio.to_thread(derive, password, remote['salt'])
+        if key_override is None:
+            key, verifier = await asyncio.to_thread(derive, password, remote['salt'])
+        else:
+            import base64
+            key = key_override
+            verifier = base64.b64encode(hmac.new(key, b'flow-studio-project-verifier-v1', hashlib.sha256).digest()).decode()
         target = self.files.contained(['projects', project])
         link = self.linked(project)
         if (self.files.root/'projects'/project).is_symlink():
@@ -408,6 +465,13 @@ class CloudSync:
             if state.get('id') != project or state.get('version', 1) != 1:
                 raise ServiceError('Unsupported or mismatched project checkpoint.')
             validate_completed_files(state, manifest['files'])
+            if remote['snapshot'].get('context'):
+                from .context import decode
+                committed = await decode(self.codec, key, cloud, remote['snapshot']['context'])
+                if committed['project'] != project or committed['state'] != state:
+                    raise ServiceError('MongoDB context and R2 checkpoint disagree. Nothing was overwritten.')
+                if committed.get('files') != manifest['files'] or committed['prompts'] != json.loads((stage/'assets/prompt-registry.json').read_bytes()):
+                    raise ServiceError('MongoDB context and R2 prompt history disagree. Nothing was overwritten.')
             if refresh and target.exists() and self.inventory(project, json.loads(link['file_cache']))[1] != link['baseline_hash']:
                 raise ServiceError('Local files changed during cloud download. Nothing was overwritten.', 409)
             existing_record = self.service.access.record(project)
@@ -456,6 +520,31 @@ class CloudSync:
         task = asyncio.create_task(perform())
         self.tasks[identity] = (task, job)
         return {'id': identity, 'status': 'running'}
+
+    def start_bulk(self, projects):
+        if any(job.get('action') == 'sync-all' for _, job in self.tasks.values()):
+            raise ServiceError('Sync All is already running.', 409)
+        identity = str(uuid.uuid4())
+        job = {'id': identity, 'action': 'sync-all', 'project': None, 'status': 'running', 'progress': 0, 'results': []}
+        self.store.save_job(job)
+        async def perform():
+            try:
+                for index, (project, key) in enumerate(projects):
+                    try:
+                        result = await (self.sync(project, key) if self.linked(project) else self.link(project, key))
+                        job['results'].append({'project': project, 'status': 'complete', 'revision': result['revision']})
+                    except Exception as error:
+                        job['results'].append({'project': project, 'status': 'failed', 'error': str(error) if isinstance(error, ServiceError) else 'Transfer failed; local data retained.'})
+                    job['progress'] = int(100*(index+1)/len(projects))
+                    self.store.save_job(job)
+                job['status'] = 'complete'
+                job['partial'] = any(entry['status'] != 'complete' for entry in job['results'])
+            finally:
+                self.store.save_job(job)
+                self.tasks.pop(identity, None)
+        task = asyncio.create_task(perform())
+        self.tasks[identity] = (task, job)
+        return {'id': identity}
 
     async def close(self):
         if self.tasks:

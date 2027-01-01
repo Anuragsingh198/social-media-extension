@@ -8942,7 +8942,7 @@ l = /* @__PURE__ */ e(((e) => {
 			props: r
 		};
 	}
-	e.jsx = n, e.jsxs = n;
+	e.Fragment = Symbol.for("react.fragment"), e.jsx = n, e.jsxs = n;
 })), 
 // node_modules/react/jsx-runtime.js
 u = /* @__PURE__ */ e(((e, t) => {
@@ -9078,8 +9078,402 @@ function te({ id: e, label: t, labelId: n, autoComplete: r, placeholder: i }) {
 		})]
 	});
 }
+// apps/extension/src/ui/features/guide.tsx
+var ne = [
+	["Connect and create a project", "Start the Python companion and connect using its pairing token. Select New project, enter a title, story description and a password of at least 12 characters. Create project saves it; Run / resume starts production. The eye button shows the entered password. Unlock selected project opens a saved project; Set password protects older projects. Lock project ends the local unlock session."],
+	["Story, scenes and narration", "Claude writes story.md, then scenes.md. Scene and narration-chunk counts follow the story. Narration chunks stay within ElevenLabs limits. Story description controls language, audience and tone. Editable master prompts customize each stage. Save master prompts keeps the required template placeholders. Existing project prompts are retained for consistent resume."],
+	["Prompt history", "Select an unlocked project and open Prompt History. Load its history, select a template and saved version, then Save as new version, Activate selected version or Restore saved default. Keep template placeholders. New generation attempts record master versions and settings before submission; Flow references follow the saved visual plan. Earlier completed assets keep their status. Tasks from before version tracking have no invented history. Existing Save master prompts also records versions. Stop production before editing."],
+	["Audio and visuals", "Choose a voice in ElevenLabs, optionally verify its visible label, or configure the optional API voice ID and settings. Audio is generated and downloaded one chunk at a time. Images, Video or Mixed selects Flow output. Clip length is at most ten seconds. Longer narrated moments use connected visuals; saved timing and character descriptions keep the sequence consistent. Sign in to the provider sites on each device."],
+	["Run, pause, stop and progress", "Run / resume continues from saved checkpoints. Pause waits for an operation boundary. Stop interrupts browser waits and saves progress; accepted API requests and rendering may finish first. Check execution shows the local owner; Request pause asks an authorized session to pause. Closing the panel does not stop the backend workflow. Keep the companion and required Chrome profile open for browser work."],
+	["Recover or regenerate one item", "Use Find next interrupted visual or enter a chunk/shot ID in Recovery. Reset item for retry is an explicit new-generation request and may use credits. Verify the provider first. Import image or Import for this chunk attaches an already saved file. Download selected version retrieves a verified ElevenLabs version. A timeout does not prove submission failed. Missing completed media is recovered before regeneration; other completed tasks remain intact."],
+	["Assembly and export", "After narration and visuals complete, FFmpeg assembles the final video using the saved timeline. Burn subtitles includes captions. Background music, start sound effects and volume are optional. Save project audio assets and Save references retain uploaded files. Watch video opens the finished player; Save video downloads final.mp4. Reset only render to retry assembly with saved media."],
+	["Switch Chrome profiles or devices", "In another authorized profile, pair with the same companion, unlock the project, then Switch to this profile and resume. For another device, stop and sync the first device, configure MongoDB/R2 on the second, list cloud projects and restore with the original password. Provider cookies and pairing tokens are not copied. Refresh from cloud refuses conflicting edits and keeps a local backup."],
+	["Cloud sync and Sync All", "Back up selected project links and uploads an unlocked project. With cloud configured, Run also migrates an unlocked protected project before dispatching generation. MongoDB holds the encrypted committed context and prompt history; R2 retains verified files. Opening a linked project checks the cloud revision, refreshes an unchanged cache and refuses conflicting edits. Sync selected project retries pending changes. Sync All handles the projects unlocked in this Chrome session; locked projects must be unlocked first. It reports per-project failures. Verified snapshots are published only after R2 bytes and MongoDB revision checks succeed. Current generation checkpoints sync automatically for linked projects."],
+	["Storage tabs", "Select and unlock a project in Studio, then open Cloud Storage or Local Storage and Refresh. Search and filter files, select rows, preview and download. Cloud inspection verifies the encrypted manifest; no credential values or password hashes are displayed. Local timestamps depend on the operating system. Use cloud restore to rebuild a missing working directory."],
+	["Data management and current limits", "This increment provides inspection and transfer controls. Permanent local/cloud deletion, dependency invalidation, cache eviction, individual cache hydration and password-format migration are subsequent migration steps. They are not exposed as working controls yet. Do not delete task files manually to request regeneration: use Recovery. Keep project passwords and independent backups. Cloud access errors retain local files and upload queues."]
+];
+function x() {
+	return /* @__PURE__ */ p.jsx("section", {
+		"aria-label": "How to Use",
+		children: /* @__PURE__ */ p.jsx(m, {
+			title: "How to Use",
+			caption: "Start here, then use the Studio controls. The guide describes the currently available behavior.",
+			children: ne.map(([e, t]) => /* @__PURE__ */ p.jsxs("details", {
+				className: "disclosure mb-3",
+				children: [/* @__PURE__ */ p.jsx("summary", { children: e }), /* @__PURE__ */ p.jsx("p", {
+					className: "pt-3 text-sm leading-relaxed text-slate-300",
+					children: t
+				})]
+			}, e))
+		})
+	});
+}
+// apps/extension/src/ui/features/storage.tsx
+var S = () => globalThis.Companion, re = () => document.getElementById("projectSelect")?.value;
+function ie({ location: e }) {
+	let [t, n] = d.useState(null), [r, i] = d.useState(""), [a, o] = d.useState("all"), [s, c] = d.useState(/* @__PURE__ */ new Set()), [l, u] = d.useState("Select and unlock a project in Studio, then refresh."), [f, h] = d.useState(""), [g, _] = d.useState(null);
+	d.useEffect(() => () => {
+		f && URL.revokeObjectURL(f);
+	}, [f]);
+	async function v(t, n = !1) {
+		try {
+			if (re() !== t.project) throw Error("Refresh after changing the selected project.");
+			let r = e === "local" ? await S().get("projects/" + t.project + "/" + t.path) : await (await S().request("/v1/storage/cloud-file", {
+				method: "POST",
+				project: t.project,
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					project: t.project,
+					path: t.path
+				})
+			})).blob(), i = URL.createObjectURL(r.slice(0, r.size, t.type));
+			if (h(i), n) {
+				let e = document.createElement("a");
+				e.href = i, e.download = t.name, e.click();
+			} else _({
+				name: t.name,
+				type: t.type,
+				.../^(text\/|application\/json)/.test(t.type) ? { text: await r.text() } : {}
+			});
+		} catch (e) {
+			u(e.message);
+		}
+	}
+	let y = (t?.files || []).filter((e) => e.path.toLowerCase().includes(r.toLowerCase()) && (a === "all" || e.type.startsWith(a)));
+	return /* @__PURE__ */ p.jsx("section", {
+		"aria-label": e === "cloud" ? "Cloud Storage" : "Local Storage",
+		children: /* @__PURE__ */ p.jsxs(m, {
+			title: e === "cloud" ? "Cloud Storage" : "Local Storage",
+			caption: "Inspect an unlocked project. Generation and saved files are unchanged by refresh.",
+			children: [
+				/* @__PURE__ */ p.jsx(b, {
+					onClick: async function() {
+						try {
+							let t = re();
+							if (!t) throw Error("Select a saved project in Studio first.");
+							u("Reading verified storage metadata…");
+							let r = await S().post("/v1/storage/inspect", {
+								project: t,
+								location: e
+							});
+							n(r), c(/* @__PURE__ */ new Set()), u("Loaded " + r.files.length + " files.");
+						} catch (e) {
+							u(e.message);
+						}
+					},
+					children: "Refresh storage"
+				}),
+				/* @__PURE__ */ p.jsx("p", {
+					role: "status",
+					className: "hint mt-3",
+					children: l
+				}),
+				t && /* @__PURE__ */ p.jsxs(p.Fragment, { children: [
+					/* @__PURE__ */ p.jsxs("p", {
+						className: "hint",
+						children: [
+							"Project: ",
+							t.project,
+							" · cloud revision: ",
+							t.revision ?? "not linked"
+						]
+					}),
+					e === "cloud" && /* @__PURE__ */ p.jsxs("details", {
+						className: "disclosure my-3",
+						children: [
+							/* @__PURE__ */ p.jsx("summary", { children: "MongoDB synchronization and project context" }),
+							/* @__PURE__ */ p.jsx("p", {
+								className: "hint",
+								children: t.metadataSource
+							}),
+							/* @__PURE__ */ p.jsx("pre", {
+								className: "max-h-80 overflow-auto whitespace-pre-wrap text-xs",
+								children: JSON.stringify(t.metadata, null, 2)
+							})
+						]
+					}),
+					/* @__PURE__ */ p.jsx("div", {
+						className: "field",
+						children: /* @__PURE__ */ p.jsxs("label", { children: ["Search files", /* @__PURE__ */ p.jsx("input", {
+							value: r,
+							onChange: (e) => i(e.target.value)
+						})] })
+					}),
+					/* @__PURE__ */ p.jsx("div", {
+						className: "field",
+						children: /* @__PURE__ */ p.jsxs("label", { children: ["File type", /* @__PURE__ */ p.jsxs("select", {
+							value: a,
+							onChange: (e) => o(e.target.value),
+							children: [/* @__PURE__ */ p.jsx("option", {
+								value: "all",
+								children: "All types"
+							}), [
+								"audio/",
+								"video/",
+								"image/",
+								"text/",
+								"application/"
+							].map((e) => /* @__PURE__ */ p.jsx("option", { children: e }, e))]
+						})] })
+					}),
+					/* @__PURE__ */ p.jsxs("p", {
+						className: "hint",
+						children: [s.size, " selected"]
+					}),
+					/* @__PURE__ */ p.jsx(b, {
+						onClick: () => c(new Set(y.map((e) => e.path))),
+						children: "Select visible files"
+					}),
+					/* @__PURE__ */ p.jsx(b, {
+						onClick: () => c(/* @__PURE__ */ new Set()),
+						children: "Clear selection"
+					}),
+					/* @__PURE__ */ p.jsx("div", {
+						className: "mt-4 space-y-3",
+						children: y.map((e) => /* @__PURE__ */ p.jsxs("article", {
+							className: "rounded-lg border border-slate-700 p-3",
+							children: [
+								/* @__PURE__ */ p.jsxs("label", {
+									className: "flex gap-2",
+									children: [/* @__PURE__ */ p.jsx("input", {
+										type: "checkbox",
+										checked: s.has(e.path),
+										onChange: (t) => c((n) => {
+											let r = new Set(n);
+											return t.target.checked ? r.add(e.path) : r.delete(e.path), r;
+										})
+									}), /* @__PURE__ */ p.jsx("span", {
+										className: "break-all text-sm",
+										children: e.path
+									})]
+								}),
+								/* @__PURE__ */ p.jsxs("p", {
+									className: "hint",
+									children: [
+										e.type,
+										" · ",
+										e.bytes.toLocaleString(),
+										" bytes · ",
+										e.sync
+									]
+								}),
+								/* @__PURE__ */ p.jsxs("p", {
+									className: "hint",
+									children: [
+										"Project: ",
+										e.project,
+										" · ",
+										e.tasks.map((e) => e.id).join(", ") || "supporting file"
+									]
+								}),
+								/* @__PURE__ */ p.jsxs("p", {
+									className: "hint",
+									children: [
+										"Created: ",
+										e.created || "unavailable",
+										" · Modified: ",
+										e.modified || "unavailable"
+									]
+								}),
+								/* @__PURE__ */ p.jsxs("p", {
+									className: "hint",
+									children: [
+										"Local: ",
+										e.local ? "yes" : "no",
+										" · Cloud: ",
+										e.cloud === null ? "unknown" : e.cloud ? "yes" : "no"
+									]
+								}),
+								/* @__PURE__ */ p.jsxs("div", {
+									className: "row",
+									children: [/* @__PURE__ */ p.jsx(b, {
+										onClick: () => v(e),
+										children: "Preview"
+									}), /* @__PURE__ */ p.jsx(b, {
+										onClick: () => v(e, !0),
+										children: "Download"
+									})]
+								})
+							]
+						}, e.path))
+					})
+				] }),
+				g && /* @__PURE__ */ p.jsxs("div", {
+					className: "mt-4",
+					children: [/* @__PURE__ */ p.jsx("h3", { children: g.name }), g.text === void 0 ? g.type.startsWith("image/") && !g.type.includes("svg") ? /* @__PURE__ */ p.jsx("img", {
+						src: f,
+						alt: g.name,
+						className: "max-w-full"
+					}) : g.type.startsWith("video/") ? /* @__PURE__ */ p.jsx("video", {
+						src: f,
+						controls: !0,
+						className: "w-full"
+					}) : g.type.startsWith("audio/") ? /* @__PURE__ */ p.jsx("audio", {
+						src: f,
+						controls: !0
+					}) : /* @__PURE__ */ p.jsx("p", { children: "Preview unavailable for this type. Use Download." }) : /* @__PURE__ */ p.jsx("pre", {
+						className: "max-h-96 overflow-auto whitespace-pre-wrap text-xs",
+						children: g.text
+					})]
+				})
+			]
+		})
+	});
+}
+// apps/extension/src/ui/features/prompts.tsx
+var ae = {
+	"story-generation.md": "storyPrompt",
+	"scene-generation.md": "scenePrompt",
+	"visual-generation.md": "visualPrompt"
+}, oe = () => document.getElementById("projectSelect")?.value, se = () => globalThis.Companion;
+function ce() {
+	let [e, t] = d.useState(null), [n, r] = d.useState(""), [i, a] = d.useState("story-generation.md"), [o, s] = d.useState(""), [c, l] = d.useState(""), [u, f] = d.useState("Select and unlock a project in Studio, then load its prompt history."), [h, g] = d.useState(!1);
+	function _(e, t) {
+		a(t);
+		let n = e.prompts[t], r = n?.versions.find((e) => e.id === n.active);
+		s(r?.id || ""), l(r?.content || "");
+	}
+	async function v(r) {
+		g(!0);
+		try {
+			if (!e || oe() !== n) throw Error("Reload prompt history after changing projects.");
+			if (r === "edit" && !({
+				"story-generation.md": ["{{topic}}"],
+				"scene-generation.md": ["{{story}}"],
+				"visual-generation.md": [
+					"{{chunk}}",
+					"{{scenes}}",
+					"{{mode}}",
+					"{{seconds}}"
+				]
+			}[i] || []).every((e) => c.includes(e))) throw Error("Keep the generation placeholders in this prompt.");
+			let a = await se().post("/v1/prompts/" + r, {
+				project: n,
+				name: i,
+				expected: e.prompts[i]?.active ?? null,
+				content: c,
+				version: o
+			}), s = document.getElementById(ae[i]);
+			s && (s.value = a.result.content);
+			let l = await se().post("/v1/prompts/list", { project: n });
+			t(l.registry), _(l.registry, i), f("Prompt version saved. Completed audio and images retain their existing status.");
+		} catch (e) {
+			f(e.message);
+		} finally {
+			g(!1);
+		}
+	}
+	let y = e?.prompts[i], ee = Object.values(e?.bindings || {}).filter((e) => e.prompts[i] === o);
+	return /* @__PURE__ */ p.jsxs(m, {
+		title: "Master prompt history",
+		caption: "Version the existing story, scene and visual templates. Stop production before editing. Earlier versions remain available; saving a prompt does not regenerate completed assets.",
+		children: [
+			/* @__PURE__ */ p.jsx(b, {
+				onClick: async function() {
+					g(!0);
+					try {
+						let e = oe();
+						if (!e) throw Error("Select a saved project in Studio first.");
+						if (!(await se().json("/v1/health")).promptVersions) throw Error("Restart the Python companion to enable prompt history.");
+						let n = await se().post("/v1/prompts/list", { project: e });
+						r(e), t(n.registry), _(n.registry, i), f("Loaded " + n.source + (n.revision === null ? "" : " · revision " + n.revision) + ".");
+					} catch (e) {
+						f(e.message);
+					} finally {
+						g(!1);
+					}
+				},
+				disabled: h,
+				children: "Load prompt history"
+			}),
+			/* @__PURE__ */ p.jsx("p", {
+				role: "status",
+				className: "hint mt-3",
+				children: u
+			}),
+			e && /* @__PURE__ */ p.jsxs("fieldset", {
+				disabled: h,
+				className: "min-w-0 border-0 p-0",
+				children: [
+					/* @__PURE__ */ p.jsxs("p", {
+						className: "hint",
+						children: ["Project: ", n]
+					}),
+					/* @__PURE__ */ p.jsxs("label", {
+						className: "field",
+						children: ["Generation template", /* @__PURE__ */ p.jsx("select", {
+							"aria-label": "Generation template",
+							value: i,
+							onChange: (t) => _(e, t.target.value),
+							children: Object.entries(e.prompts).filter(([, e]) => !e.archived).map(([e]) => /* @__PURE__ */ p.jsx("option", { children: e }, e))
+						})]
+					}),
+					/* @__PURE__ */ p.jsxs("label", {
+						className: "field",
+						children: ["Saved version", /* @__PURE__ */ p.jsx("select", {
+							"aria-label": "Saved prompt version",
+							value: o,
+							onChange: (e) => {
+								s(e.target.value), l(y?.versions.find((t) => t.id === e.target.value)?.content || "");
+							},
+							children: y?.versions.map((e) => /* @__PURE__ */ p.jsxs("option", {
+								value: e.id,
+								children: [
+									"Version ",
+									e.version,
+									e.id === y.active ? " · active" : "",
+									" · ",
+									e.created
+								]
+							}, e.id))
+						})]
+					}),
+					/* @__PURE__ */ p.jsxs("label", {
+						className: "field",
+						children: ["Prompt content", /* @__PURE__ */ p.jsx("textarea", {
+							"aria-label": "Versioned prompt content",
+							rows: 14,
+							value: c,
+							onChange: (e) => l(e.target.value)
+						})]
+					}),
+					/* @__PURE__ */ p.jsxs("div", {
+						className: "row",
+						children: [
+							/* @__PURE__ */ p.jsx(b, {
+								onClick: () => v("edit"),
+								children: "Save as new version"
+							}),
+							/* @__PURE__ */ p.jsx(b, {
+								onClick: () => v("activate"),
+								disabled: !o || o === y?.active,
+								children: "Activate selected version"
+							}),
+							/* @__PURE__ */ p.jsx(b, {
+								onClick: () => v("default"),
+								children: "Restore saved default"
+							})
+						]
+					}),
+					/* @__PURE__ */ p.jsxs("p", {
+						className: "hint mt-3",
+						children: [ee.length, " recorded generation attempts used this master version. Historical tasks created before version tracking remain unchanged."]
+					}),
+					ee.length > 0 && /* @__PURE__ */ p.jsxs("details", {
+						className: "disclosure",
+						children: [/* @__PURE__ */ p.jsx("summary", { children: "Generation references" }), /* @__PURE__ */ p.jsx("ul", { children: ee.map((e) => /* @__PURE__ */ p.jsxs("li", { children: [
+							e.task,
+							" · attempt ",
+							e.attempt
+						] }, e.task + ":" + e.attempt + ":" + e.recorded)) })]
+					})
+				]
+			})
+		]
+	});
+}
 // apps/extension/src/ui/features/workspace.tsx
-function ne() {
+function le() {
 	return /* @__PURE__ */ p.jsxs(m, {
 		id: "connection",
 		title: "Local companion",
@@ -9104,7 +9498,7 @@ function ne() {
 		})]
 	});
 }
-function x() {
+function ue() {
 	return /* @__PURE__ */ p.jsxs(h, {
 		title: "Voice and generation settings",
 		children: [
@@ -9150,7 +9544,7 @@ function x() {
 		]
 	});
 }
-function S() {
+function de() {
 	return /* @__PURE__ */ p.jsx(m, {
 		id: "project",
 		title: "Your project",
@@ -9260,12 +9654,12 @@ function S() {
 						defaultValue: "10"
 					})]
 				}),
-				/* @__PURE__ */ p.jsx(x, {})
+				/* @__PURE__ */ p.jsx(ue, {})
 			]
 		})
 	});
 }
-function re() {
+function fe() {
 	return /* @__PURE__ */ p.jsx(m, {
 		id: "execution",
 		title: "Production",
@@ -9346,7 +9740,7 @@ function re() {
 		})
 	});
 }
-function ie() {
+function pe() {
 	return /* @__PURE__ */ p.jsx(m, {
 		id: "cloud",
 		title: "Continue on another device",
@@ -9407,7 +9801,7 @@ function ie() {
 		})
 	});
 }
-function ae() {
+function me() {
 	return /* @__PURE__ */ p.jsx(m, {
 		id: "recovery",
 		title: "Recovery",
@@ -9463,7 +9857,7 @@ function ae() {
 		})
 	});
 }
-function oe() {
+function he() {
 	return /* @__PURE__ */ p.jsx(m, {
 		id: "prompts",
 		title: "Master prompts",
@@ -9493,7 +9887,7 @@ function oe() {
 		})
 	});
 }
-function se() {
+function ge() {
 	return /* @__PURE__ */ p.jsx(m, {
 		id: "assets",
 		title: "Project assets",
@@ -9544,13 +9938,13 @@ function se() {
 		})
 	});
 }
-var ce = d.memo(function() {
+var _e = d.memo(function() {
 	return /* @__PURE__ */ p.jsxs("main", {
 		id: "storyStudio",
 		children: [
-			/* @__PURE__ */ p.jsx(ne, {}),
-			/* @__PURE__ */ p.jsx(S, {}),
-			/* @__PURE__ */ p.jsx(re, {}),
+			/* @__PURE__ */ p.jsx(le, {}),
+			/* @__PURE__ */ p.jsx(de, {}),
+			/* @__PURE__ */ p.jsx(fe, {}),
 			/* @__PURE__ */ p.jsx(m, {
 				id: "timeline",
 				title: "Visual timeline",
@@ -9560,10 +9954,10 @@ var ce = d.memo(function() {
 					children: [/* @__PURE__ */ p.jsx(g, { children: "Generated visuals in narration order." }), /* @__PURE__ */ p.jsx("div", { id: "visualRows" })]
 				})
 			}),
-			/* @__PURE__ */ p.jsx(ae, {}),
-			/* @__PURE__ */ p.jsx(oe, {}),
-			/* @__PURE__ */ p.jsx(se, {}),
-			/* @__PURE__ */ p.jsx(ie, {}),
+			/* @__PURE__ */ p.jsx(me, {}),
+			/* @__PURE__ */ p.jsx(he, {}),
+			/* @__PURE__ */ p.jsx(ge, {}),
+			/* @__PURE__ */ p.jsx(pe, {}),
 			/* @__PURE__ */ p.jsxs(m, {
 				id: "activity",
 				title: "Activity",
@@ -9588,7 +9982,7 @@ var ce = d.memo(function() {
 	});
 });
 // apps/extension/src/ui/components/Progress.tsx
-function le({ title: e, done: t, total: n }) {
+function ve({ title: e, done: t, total: n }) {
 	return /* @__PURE__ */ p.jsxs("div", { children: [/* @__PURE__ */ p.jsxs("div", {
 		className: "mb-2 flex justify-between text-xs",
 		children: [/* @__PURE__ */ p.jsx("span", {
@@ -9611,7 +10005,7 @@ function le({ title: e, done: t, total: n }) {
 		})
 	})] });
 }
-function ue({ snapshot: e }) {
+function ye({ snapshot: e }) {
 	let t = e.tasks.filter((e) => e.kind === "audio"), n = e.tasks.filter((e) => e.kind === "visual");
 	return /* @__PURE__ */ p.jsxs("section", {
 		"aria-label": "Workflow progress",
@@ -9629,11 +10023,11 @@ function ue({ snapshot: e }) {
 			}),
 			/* @__PURE__ */ p.jsxs("div", {
 				className: "grid2",
-				children: [/* @__PURE__ */ p.jsx(le, {
+				children: [/* @__PURE__ */ p.jsx(ve, {
 					title: "Narration",
 					done: t.filter((e) => e.status === "done").length,
 					total: t.length
-				}), /* @__PURE__ */ p.jsx(le, {
+				}), /* @__PURE__ */ p.jsx(ve, {
 					title: "Visuals",
 					done: n.filter((e) => e.status === "done").length,
 					total: n.length
@@ -9667,7 +10061,7 @@ function ue({ snapshot: e }) {
 	});
 }
 // apps/extension/src/ui/runtime.ts
-var de = "story-studio:workflow", fe = [
+var be = "story-studio:workflow", xe = [
 	"companion-client.js",
 	"studio-timing.js",
 	"visual-plan.js",
@@ -9680,9 +10074,9 @@ var de = "story-studio:workflow", fe = [
 	"apps/extension/src/services/workflow-core.js",
 	"pipeline.js",
 	"apps/extension/src/ui/cloud.js"
-], pe, 
+], Se,
 // apps/extension/src/ui/main.tsx
-me = class extends d.Component {
+Ce = class extends d.Component {
 	state = { failed: !1 };
 	static getDerivedStateFromError() {
 		return { failed: !0 };
@@ -9701,9 +10095,9 @@ me = class extends d.Component {
 			]
 		}) : this.props.children;
 	}
-}, he = document.getElementById("root");
-if (!he) throw Error("Story Studio root is missing.");
-f.createRoot(he).render(/* @__PURE__ */ p.jsx(me, { children: /* @__PURE__ */ p.jsx(function() {
+}, we = document.getElementById("root");
+if (!we) throw Error("Story Studio root is missing.");
+f.createRoot(we).render(/* @__PURE__ */ p.jsx(Ce, { children: /* @__PURE__ */ p.jsx(function() {
 	let [e, t] = d.useState("loading"), [n, r] = d.useState(""), i = (
 	// apps/extension/src/ui/hooks/useWorkflow.ts
 	function() {
@@ -9715,14 +10109,14 @@ f.createRoot(he).render(/* @__PURE__ */ p.jsx(me, { children: /* @__PURE__ */ p.
 		});
 		return d.useEffect(() => {
 			let e = (e) => t(e.detail);
-			return window.addEventListener(de, e), () => window.removeEventListener(de, e);
+			return window.addEventListener(be, e), () => window.removeEventListener(be, e);
 		}, []), e;
-	})();
+	})(), [a, o] = d.useState("studio"), [s, c] = d.useState("");
 	return d.useEffect(() => {
 		let e = !0;
-		return (pe ||= (async () => {
+		return (Se ||= (async () => {
 			if (!globalThis.chrome?.runtime?.id) throw Error("Open Story Studio from the Chrome extension side panel.");
-			for (let e of fe) await new Promise((t, n) => {
+			for (let e of xe) await new Promise((t, n) => {
 				let r = document.createElement("script");
 				r.src = chrome.runtime.getURL(e), r.async = !1, r.onload = () => t(), r.onerror = () => n(/* @__PURE__ */ Error("Could not load " + e + ". Reload the extension and reopen Story Studio.")), document.head.append(r);
 			});
@@ -9760,43 +10154,98 @@ f.createRoot(he).render(/* @__PURE__ */ p.jsx(me, { children: /* @__PURE__ */ p.
 					})
 				]
 			}),
-			/* @__PURE__ */ p.jsx("nav", {
-				"aria-label": "Studio navigation",
-				className: "sticky top-0 z-10 mb-4 flex gap-1 overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/95 p-1 backdrop-blur",
-				children: [
-					["project", "Project"],
-					["execution", "Production"],
-					["timeline", "Visuals"],
-					["assets", "Assets"],
-					["activity", "Activity"]
-				].map(([e, t]) => /* @__PURE__ */ p.jsx("a", {
-					href: `#${e}`,
-					className: "rounded-lg px-3 py-2 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-white",
+			/* @__PURE__ */ p.jsxs("div", {
+				role: "tablist",
+				"aria-label": "Workspace tabs",
+				className: "mb-4 flex flex-wrap gap-2",
+				children: [[
+					["studio", "Studio"],
+					["guide", "How to Use"],
+					["prompts", "Prompt History"],
+					["cloudStorage", "Cloud Storage"],
+					["localStorage", "Local Storage"]
+				].map(([e, t]) => /* @__PURE__ */ p.jsx("button", {
+					role: "tab",
+					"aria-selected": a === e,
+					onClick: () => o(e),
 					children: t
-				}, e))
+				}, e)), /* @__PURE__ */ p.jsx("button", {
+					disabled: e !== "ready",
+					onClick: async function() {
+						try {
+							let { projectAccessSessions: e = {} } = await chrome.storage.session.get("projectAccessSessions"), t = Object.entries(e).map(([e, t]) => ({
+								id: e,
+								session: t
+							}));
+							if (!t.length) throw Error("Unlock the projects you want to synchronize first.");
+							let n = globalThis.Companion, r = await n.post("/v1/storage/sync-all", { projects: t });
+							for (;;) {
+								let e = await n.json("/v1/cloud/jobs/" + r.id);
+								if (c("Sync All · " + e.progress + "%"), e.status === "complete") {
+									c(e.partial ? "Some projects need attention: " + e.results.filter((e) => e.status !== "complete").map((e) => e.project + ": " + e.error).join("; ") : "All " + t.length + " unlocked projects synchronized.");
+									break;
+								}
+								if (["failed", "interrupted"].includes(e.status)) throw Error(e.error);
+								await new Promise((e) => setTimeout(e, 1e3));
+							}
+						} catch (e) {
+							c(e.message);
+						}
+					},
+					children: "Sync All"
+				})]
 			}),
-			e === "loading" && /* @__PURE__ */ p.jsx("p", {
+			/* @__PURE__ */ p.jsx("p", {
 				role: "status",
-				className: "mb-4 animate-pulse text-xs text-teal-300",
-				children: "Opening your studio…"
+				className: "hint",
+				children: s
 			}),
-			e === "error" && /* @__PURE__ */ p.jsxs("div", {
-				role: "alert",
-				className: "mb-4 rounded-xl border border-rose-700 bg-rose-950/50 p-4 text-sm text-rose-200",
+			a === "guide" && /* @__PURE__ */ p.jsx(x, {}),
+			a === "cloudStorage" && /* @__PURE__ */ p.jsx(ie, { location: "cloud" }),
+			a === "localStorage" && /* @__PURE__ */ p.jsx(ie, { location: "local" }),
+			a === "prompts" && /* @__PURE__ */ p.jsx(ce, {}),
+			/* @__PURE__ */ p.jsxs("div", {
+				hidden: a !== "studio",
 				children: [
-					n,
-					" ",
-					/* @__PURE__ */ p.jsx("a", {
-						href: "panel-legacy.html",
-						children: "Open previous interface"
+					/* @__PURE__ */ p.jsx("nav", {
+						"aria-label": "Studio navigation",
+						className: "sticky top-0 z-10 mb-4 flex gap-1 overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/95 p-1 backdrop-blur",
+						children: [
+							["project", "Project"],
+							["execution", "Production"],
+							["timeline", "Visuals"],
+							["assets", "Assets"],
+							["activity", "Activity"]
+						].map(([e, t]) => /* @__PURE__ */ p.jsx("a", {
+							href: `#${e}`,
+							className: "rounded-lg px-3 py-2 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-white",
+							children: t
+						}, e))
+					}),
+					e === "loading" && /* @__PURE__ */ p.jsx("p", {
+						role: "status",
+						className: "mb-4 animate-pulse text-xs text-teal-300",
+						children: "Opening your studio…"
+					}),
+					e === "error" && /* @__PURE__ */ p.jsxs("div", {
+						role: "alert",
+						className: "mb-4 rounded-xl border border-rose-700 bg-rose-950/50 p-4 text-sm text-rose-200",
+						children: [
+							n,
+							" ",
+							/* @__PURE__ */ p.jsx("a", {
+								href: "panel-legacy.html",
+								children: "Open previous interface"
+							})
+						]
+					}),
+					/* @__PURE__ */ p.jsx(ye, { snapshot: i }),
+					/* @__PURE__ */ p.jsx("fieldset", {
+						disabled: e !== "ready",
+						className: "min-w-0 border-0 p-0",
+						children: /* @__PURE__ */ p.jsx(_e, {})
 					})
 				]
-			}),
-			/* @__PURE__ */ p.jsx(ue, { snapshot: i }),
-			/* @__PURE__ */ p.jsx("fieldset", {
-				disabled: e !== "ready",
-				className: "min-w-0 border-0 p-0",
-				children: /* @__PURE__ */ p.jsx(ce, {})
 			}),
 			/* @__PURE__ */ p.jsx("footer", {
 				className: "mt-6 text-center text-[11px] text-slate-500",

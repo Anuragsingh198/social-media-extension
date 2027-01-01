@@ -45,6 +45,9 @@ async def main():
                 a.files.write('projects/'+project+'/'+name, value)
             a.repository.refresh(project)
             saved = await a.cloud.link(project, key)
+            first = a.context.read_registry(project)['prompts']['story-generation.md']['active']
+            version = a.context.edit(project, 'story-generation.md', 'Synthetic story prompt {{topic}}', first)
+            saved = await a.cloud.sync(project, key)
             await b.cloud.restore(saved['cloudId'], password)
             restored = json.loads(b.repository.checkpoint(project))
             if restored['audio'] != state['audio'] or restored['video'] != state['video'] or restored['attempts'] != state['attempts']:
@@ -52,8 +55,13 @@ async def main():
             for name in ('audio/check.wav', 'images/check.png', 'story.md'):
                 if b.files.safe_file('projects/'+project+'/'+name).read_bytes() != values[name]:
                     raise ServiceError('Synthetic restored media bytes did not match.')
-            await b.access.unlock(project, password)
-            result.update(live_metadata='verified', live_storage='verified', encrypted_restore='verified')
+            unlocked = await b.access.unlock(project, password)
+            bkey = b.access.sessions[unlocked['session']]['key']
+            context = await b.cloud.load_context(project, bkey)
+            if context['source'] != 'mongodb' or context['context']['prompts']['prompts']['story-generation.md']['active'] != version['id']:
+                raise ServiceError('Synthetic MongoDB context/prompt history did not match.')
+            result.update(live_metadata='verified', live_storage='verified', encrypted_restore='verified',
+                mongodb_context='verified', prompt_versions='verified')
         finally:
             link = a.cloud.linked(project)
             transport = a.cloud.transport

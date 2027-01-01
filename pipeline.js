@@ -143,6 +143,7 @@ async function selectState() {
     if(!validName(id)) throw new Error('Invalid project ID.');
     const access=await Companion.post('/v1/access/status',{id});
     if(!access.authorized) throw new Error('Unlock the selected project with its password first.');
+    if(health?.contextAuthority) await Companion.post('/v1/context/load',{project:id});
     currentState=JSON.parse(await Companion.text(projectRoot(id)+'project-state.json'));
     if(currentState.id!==id) throw new Error('Project state does not match its directory.');
     $('studioTitle').value=currentState.title;
@@ -512,8 +513,10 @@ $('btnRetry').onclick=async()=>{
       if(item==='story' && state.operations.story==='done' || item==='scenes' && state.operations.scenes==='done')
         throw new Error('Create a new project to replace a completed story or scene plan.');
       if(item==='render') state.render=null;else state.operations[item]='pending';
+      if(item!=='render') {state.attempts=state.attempts || {};state.attempts[item]=(state.attempts[item] || 1)+1;}
     } else if(item.startsWith('visuals_') && state.visualPlans?.[item.slice(8)]==='inflight') {
       delete state.visualPlans[item.slice(8)];
+      state.attempts=state.attempts || {};state.attempts[item]=(state.attempts[item] || 1)+1;
     } else if(state.audio[item] || state.video[item]) {
       state.attempts=state.attempts || {};
       state.attempts[item]=(state.attempts[item] || 1)+1;
@@ -608,6 +611,8 @@ $('projectSelect').onchange=async()=>{
     $('accessStatus').textContent=access.protected?(access.authorized?'Project unlocked.':'Enter the project password and click Unlock selected project.'):
       'Existing project has no password yet. Enter a new password of at least 12 characters and click Set password for selected project.';
     if(!access.authorized) return;
+    if(health?.contextAuthority) await Companion.post('/v1/context/load',{project:id});
+    if(value('projectSelect')!==id) return;
     const s=JSON.parse(await Companion.text(projectRoot(id)+'project-state.json'));
     $('studioTitle').value=s.title;$('studioIdea').value=s.topic;applyPrefs(s.settings);
     $('mediaStatus').textContent=s.status+' · '+id;
