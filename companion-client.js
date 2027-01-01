@@ -17,7 +17,7 @@ globalThis.Companion = (() => {
     const url=new URL(route,base), relative=decodeURIComponent(url.pathname), prefix=url.searchParams.get('prefix') || '';
     let project=options.project || /^\/v1\/file\/projects\/([^/]+)\//.exec(relative)?.[1] || /^projects\/([^/]+)(?:\/|$)/.exec(prefix)?.[1];
     if(!project && options.body && typeof options.body==='string') {
-      try {const data=JSON.parse(options.body);project=data.project || (/^\/v1\/(access|drive)\//.test(relative)?data.id:null);} catch {}
+      try {const data=JSON.parse(options.body);project=data.project || (/^\/v1\/(access|cloud)\//.test(relative)?data.id:null);} catch {}
     }
     const {project:ignored,...fetchOptions}=options;
     const {projectAccessSessions={},projectLeases={}}=await sessionData();
@@ -27,7 +27,7 @@ globalThis.Companion = (() => {
       ...(projectAccessSessions[project]?{'X-Project-Session':projectAccessSessions[project]}:{}),
       ...(projectLease?{'X-Project-Lease':projectLease}:{})}});
     if(response.headers.get('X-Flow-Studio-Protocol')!=='4')
-      throw new Error('The running companion is outdated. Stop it with Ctrl+C, start node companion/server.js again, then reconnect.');
+      throw new Error('The running companion is outdated. Pause the project, restart the companion, then reconnect.');
     if(!response.ok) {
       let detail={};try {detail=await response.json();} catch {}
       const e=new Error(detail.error || 'Companion request failed ('+response.status+').');
@@ -35,7 +35,21 @@ globalThis.Companion = (() => {
     }
     return response;
   }
-  const json=async(route,options)=> (await request(route,options)).json();
+  const json=async(route,options)=> {
+    const result=await (await request(route,options)).json();
+    if(result.cloudJob) {
+      for(;;) {
+        const job=await (await request('/v1/cloud/jobs/'+encodeURIComponent(result.cloudJob),{project:result.cloudProject})).json();
+        if(job.status==='complete') break;
+        if(['failed','interrupted'].includes(job.status)) {
+          const error=new Error(job.error || 'Cloud checkpoint could not be confirmed. Local files are retained.');
+          error.status=job.errorStatus || 503;throw error;
+        }
+        await new Promise(resolve=>setTimeout(resolve,1000));
+      }
+    }
+    return result;
+  };
   const post=(route,data)=>json(route,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
   const file=relative=>'/v1/file/'+relative.split('/').map(encodeURIComponent).join('/');
   async function put(relative,blob) {

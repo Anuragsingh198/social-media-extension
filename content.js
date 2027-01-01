@@ -1,4 +1,9 @@
 (() => {
+  let workflowCommand=null,workflowProject=null;
+  const sendWorker=message=>chrome.runtime.sendMessage({...message,
+    ...(workflowProject?{projectId:message.projectId || workflowProject}:{}),
+    ...(workflowCommand?{workflowCommand}:{})});
+
   if (window.__storyStudioFlowVersion===3) return;
   window.__storyStudioFlowVersion=3;
 
@@ -9,7 +14,7 @@
   const report = (text, extra = {}) => {
     try {
       if (!chrome.runtime?.id) return;
-      chrome.runtime.sendMessage({ type: 'status', text, runId:activeRunId, ...extra }).catch(() => {});
+      sendWorker({ type: 'status', text, runId:activeRunId, ...extra }).catch(() => {});
     } catch {}
   };
 
@@ -94,7 +99,7 @@
     let clicked = false;
     try {
       if (chrome.runtime?.id) {
-        const res = await chrome.runtime.sendMessage({ type: 'trustedClick', x:clickX, y:clickY });
+        const res = await sendWorker({ type: 'trustedClick', x:clickX, y:clickY });
         clicked = Boolean(res && res.ok);
       }
     } catch {}
@@ -254,7 +259,7 @@
       const reader=new FileReader();
       reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob);
     });
-    const stored=await chrome.runtime.sendMessage({type:'storeAsset',url:dataUrl,kind,outputPath,projectId});
+    const stored=await sendWorker({type:'storeAsset',url:dataUrl,kind,outputPath,projectId});
     if(!stored?.ok) throw new Error(stored?.error || 'Could not store media.');
     return stored.localPath;
   }
@@ -349,6 +354,7 @@
         !['image','video'].includes(msg.item.type) || typeof msg.item.prompt!=='string') {
         sendResponse({ok:false,error:'Invalid Story Studio visual request.'});return;
       }
+      workflowCommand=msg.item.workflowCommand || null;workflowProject=msg.item.projectId;
       activeRunId=msg.runId;
       generateStudioVisual(msg.item,msg.opts || {});
       sendResponse({ok:true});return;

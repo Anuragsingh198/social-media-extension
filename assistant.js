@@ -1,6 +1,11 @@
 (() => {
-  if (window.__flowStudioAssistantVersion === 'version-guard-12') return;
-  window.__flowStudioAssistantVersion = 'version-guard-12';
+  let workflowCommand=null,workflowProject=null;
+  const sendWorker=message=>chrome.runtime.sendMessage({...message,
+    ...(workflowProject?{projectId:message.projectId || workflowProject}:{}),
+    ...(workflowCommand?{workflowCommand}:{})});
+
+  if (window.__flowStudioAssistantVersion === 'version-guard-13') return;
+  window.__flowStudioAssistantVersion = 'version-guard-13';
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let stopRequested = false;
@@ -9,7 +14,7 @@
   const report = (text, extra = {}) => {
     try {
       if (!chrome.runtime?.id) return;
-      chrome.runtime.sendMessage({ type: 'studioStatus', text, ...extra }).catch(() => {});
+      sendWorker({ type: 'studioStatus', text, ...extra }).catch(() => {});
     } catch {}
   };
 
@@ -53,7 +58,7 @@
     let clicked = false;
     try {
       if (chrome.runtime?.id) {
-        const res = await chrome.runtime.sendMessage({ type: 'trustedClick', x, y });
+        const res = await sendWorker({ type: 'trustedClick', x, y });
         clicked = Boolean(res && res.ok);
       }
     } catch {}
@@ -243,7 +248,7 @@
             const resultText=(task==='script' || task==='story') ? (getLastMarkdown(site) || nowText) : nowText;
             report(`Captured ${site} response for ${task}.`, { finished: true });
             if(['story','scenes','visuals'].includes(task)) {
-              const saved=await chrome.runtime.sendMessage({type:'storeTextResponse',task,text:resultText,projectId});
+              const saved=await sendWorker({type:'storeTextResponse',task,text:resultText,projectId});
               if(!saved?.ok) throw new Error(saved?.error || 'Could not save writer response.');
             }
             return {ok:true,resultText};
@@ -300,7 +305,7 @@
     if(editor.tagName==='TEXTAREA' || editor.tagName==='INPUT') {
       typeInto(editor,expected);
     } else {
-      const response=await chrome.runtime.sendMessage({type:'trustedType',text:expected});
+      const response=await sendWorker({type:'trustedType',text:expected});
       if(!response?.ok) throw new Error(response?.error || 'Could not type into ElevenLabs.');
     }
     await sleep(700);
@@ -320,7 +325,7 @@
       focused:el===document.activeElement,text:normalizedEditorText(editorText(el)).slice(0,12000)
     }));
     if(projectId && outputPath) {
-      await chrome.runtime.sendMessage({type:'audioEditorDiagnostic',projectId,
+      await sendWorker({type:'audioEditorDiagnostic',projectId,
         base:outputPath.split('/').pop(),expected,candidates}).catch(()=>{});
     }
     const actual=normalizedEditorText(editorText(editor));
@@ -369,7 +374,7 @@
         /generating speech|generating\.\.\.|cancel generation|stop generation/i.test((el.getAttribute('aria-label') || '')+' '+(el.textContent || ''))));
   }
   async function saveVersionMarker(projectId,outputPath,marker) {
-    const result=await chrome.runtime.sendMessage({type:'saveAudioVersionMarker',projectId,
+    const result=await sendWorker({type:'saveAudioVersionMarker',projectId,
       base:outputPath.split('/').pop(),marker});
     if(!result?.ok) throw new Error(result?.error || 'Could not save the generation marker.');
   }
@@ -450,7 +455,7 @@
     let found=false, heartbeat=Date.now();
     while(Date.now()<deadline) {
       await sleep(1500);
-      const result=await chrome.runtime.sendMessage({type:'collectAudioDownload',projectId,base,started});
+      const result=await sendWorker({type:'collectAudioDownload',projectId,base,started});
       if(!result?.ok) throw new Error(result?.error || 'Could not import the audio download.');
       if(!result.pending && result.localPath) return {ok:true,localPath:result.localPath};
       found=found || result.found;
@@ -541,7 +546,11 @@
     function runOwnedTask(task) {
       if(activeTaskId) {sendResponse({ok:false,error:'Another browser task is running.',submitted:false});return;}
       activeTaskId=msg.taskId || 'legacy';
-      task().then(sendResponse,e=>sendResponse({ok:false,error:e.message})).finally(()=>{activeTaskId=null;});
+      workflowCommand=msg.workflowCommand || null;workflowProject=msg.projectId;
+      const taskId=activeTaskId;
+      const respond=result=>msg.asyncReceipt?sendWorker({type:'studioTaskResult',taskId,result}).catch(()=>{}):sendResponse(result);
+      if(msg.asyncReceipt) sendResponse({accepted:true});
+      task().then(respond,e=>respond({ok:false,error:e.message})).finally(()=>{activeTaskId=null;});
     }
     if(msg.type==='studioReadClaudeResponse') {
       sendResponse({ok:true,text:claudeResponseText(),streaming:isStreaming('claude')});return true;
@@ -551,12 +560,12 @@
       return true;
     }
     if(msg.type==='recoverSelectedVersion') {
-      if(!activeTaskId) stopRequested=false;
+      if(!activeTaskId) {stopRequested=false;workflowCommand=msg.workflowCommand || null;workflowProject=msg.projectId;}
       recoverSelectedVersion(msg.text,msg.outputPath,msg.projectId,msg.number).then(sendResponse);
       return true;
     }
     if(msg.type==='recoverElevenLabsAudio') {
-      if(!activeTaskId) stopRequested=false;
+      if(!activeTaskId) {stopRequested=false;workflowCommand=msg.workflowCommand || null;workflowProject=msg.projectId;}
       recoverElevenLabsAudio(msg.text,msg.outputPath,msg.projectId,msg.marker).then(sendResponse);
       return true;
     }

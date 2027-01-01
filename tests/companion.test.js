@@ -7,8 +7,10 @@ test('local companion persists and verifies project files',async()=>{
   const port=await new Promise(resolve=>{
     const s=net.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>resolve(p));});
   });
-  const child=spawn(process.execPath,[path.join(__dirname,'../companion/server.js')],{
-    env:{...process.env,FLOW_STUDIO_HOME:root,FLOW_STUDIO_PORT:String(port)},stdio:'pipe'
+  const python=process.env.FLOW_TEST_BACKEND==='python';
+  const child=spawn(python?(process.env.FLOW_TEST_PYTHON || path.join(__dirname,'../.venv/bin/python')):process.execPath,
+    [path.join(__dirname,python?'../companion/server.py':'../companion/server.js')],{
+    env:{...process.env,FLOW_STUDIO_ENV_FILE:os.devNull,FLOW_STUDIO_HOME:root,FLOW_STUDIO_PORT:String(port)},stdio:'pipe'
   });
   try {
     let token;

@@ -1,0 +1,46 @@
+@import "tailwindcss";
+@source "./**/*.{ts,tsx}";
+
+@theme { --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+@layer base {
+  :root { color-scheme:dark; font-family:var(--font-sans); background:#080e1b; color:#e2e8f0; font-size:14px; }
+  body { margin:0; min-width:280px; background:radial-gradient(ellipse at top right,#122a3240,transparent 55%),#080e1b; }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  button,input,select,textarea { font:inherit; }
+  button { cursor:pointer; }
+  a { text-decoration:none; }
+  a:not(nav a) { color:#5eead4; }
+  a:hover { text-decoration:underline; }
+  :focus-visible { outline:2px solid #2dd4bf; outline-offset:3px; }
+  input[type=checkbox] { accent-color:#2dd4bf; }
+}
+@layer components {
+  .card { @apply mb-4 rounded-2xl border border-slate-800 bg-slate-900/65 p-4 shadow-sm; }
+  .field { @apply min-w-0 space-y-1.5; }
+  .field label { @apply block text-xs font-medium text-slate-400; }
+  input:not([type=checkbox]),textarea,select { @apply w-full min-w-0 rounded-lg border border-slate-700/80 bg-slate-950/70 px-3 py-2.5 text-xs text-slate-100 outline-none transition placeholder:text-slate-600 focus:border-teal-400/60; }
+  textarea { @apply resize-y leading-relaxed; }
+  input[type=file] { @apply text-slate-400; }
+  input[type=file]::file-selector-button { @apply mr-2 rounded-md border-0 bg-slate-800 px-2 py-1 text-xs text-slate-200; }
+  button { @apply rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2.5 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-700 disabled:cursor-wait disabled:opacity-50; }
+  button.primary { @apply border-teal-400 bg-teal-400 font-semibold text-slate-950 hover:bg-teal-300; }
+  button.danger { @apply border-rose-900/70 bg-rose-950/30 text-rose-300 hover:bg-rose-950/60; }
+  button.ghost { @apply border-transparent bg-transparent px-2 py-1 text-slate-400 hover:text-slate-100; }
+  .row { @apply flex flex-wrap items-center gap-2; }
+  .grid2 { @apply grid grid-cols-2 gap-3; }
+  .hint { @apply mt-2 text-[11px] leading-relaxed text-slate-400; overflow-wrap:anywhere; }
+  .check { @apply flex items-start gap-2 text-xs leading-relaxed text-slate-300; }
+  .check input { @apply mt-0.5 shrink-0; }
+  .password-field { @apply flex items-center gap-2; }
+  .password-field input { @apply flex-1; }
+  .toggle-password { @apply flex size-10 shrink-0 items-center justify-center p-2; }
+  .toggle-password svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.7; }
+  .toggle-password:not([aria-pressed=true]) .eye-slash { display:none; }
+  .disclosure { @apply rounded-xl border border-slate-800 bg-slate-950/25 p-3; }
+  .disclosure summary { @apply cursor-pointer text-xs font-medium text-slate-300; }
+  .status-badge { @apply shrink-0 rounded-full border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] capitalize text-slate-300; }
+  .status-running { @apply border-teal-700 bg-teal-950 text-teal-300; }
+  #studioLog { @apply max-h-60 min-h-32 overflow-auto whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-400; overflow-wrap:anywhere; }
+}
+@media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation:none !important; transition:none !important; scroll-behavior:auto !important; } }

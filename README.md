@@ -1,11 +1,11 @@
 # Story Studio
 
-A Chrome extension and local Node.js companion for a resumable Claude → ElevenLabs → Google Flow video production workflow. Claude determines the number of narration chunks and visual scenes from the story.
+A Chrome extension and local Python FastAPI companion for a resumable Claude → ElevenLabs → Google Flow video production workflow. Claude determines the number of narration chunks and visual scenes from the story. The previous Node companion remains available for compatibility and rollback.
 
 ## Setup
 
-1. Install Node.js 20 or newer and FFmpeg with `ffmpeg`, `ffprobe` and H.264 encoding. The subtitles filter is optional. On macOS, Homebrew's `brew install ffmpeg` is one option.
-2. From this project folder, run `node companion/server.js`. Keep the process running. It creates `youtube-automation/` inside the project folder and prints a pairing token. Set `FLOW_STUDIO_HOME` before starting to choose another writable directory.
+1. Install Python 3.11 or newer and FFmpeg with `ffmpeg`, `ffprobe` and H.264 encoding. Keep Node.js 20+ installed for encrypted cloud backups. The subtitles filter is optional. On macOS, Homebrew's `brew install ffmpeg` is one option.
+2. From this project folder, create `.venv` with `python3 -m venv .venv`, then install `apps/backend/requirements.lock.txt` using `.venv/bin/python -m pip install -r apps/backend/requirements.lock.txt`. Run `.venv/bin/python companion/server.py` and keep it running. It reuses `youtube-automation/` and the existing pairing token. Set `FLOW_STUDIO_HOME` before starting to choose another writable directory. See [switching from Node](docs/python-backend.md) before replacing an existing process.
 3. Open `chrome://extensions`, enable Developer mode, and load or reload this folder unpacked. Open the extension side panel.
 4. In **Story Studio**, paste the pairing token and click **Connect**. The companion listens only on `127.0.0.1:8765`.
 5. Sign in to Claude, ElevenLabs and Google Flow if using browser mode. In Flow, open a project and use the image or video generation controls. Turn off Flow Agent if those controls are hidden. Choose a voice in ElevenLabs. Optionally enter its visible name under **Voice and generation settings** to verify the selection.
@@ -18,6 +18,12 @@ The companion uses the browser for Claude and ElevenLabs unless their respective
 - ElevenLabs requires `ELEVENLABS_API_KEY` and a voice ID in the project settings. Voice settings are sent with every request. The timestamped speech endpoint supplies alignment when available.
 
 Keep API keys in the companion's environment. They are never stored in the extension or project files. Restart the companion after changing environment variables.
+
+With the updated Python companion, workflow scheduling runs in the backend and browser actions run in the extension worker. Closing the panel keeps the run active. Use **Switch to this profile and resume** in another paired, unlocked profile for a checkpointed handoff. Keep the companion and required Chrome profile/service tabs running. See [activation, recovery and compatibility](docs/backend-workflows.md).
+
+## Cloud sync across devices
+
+MongoDB Atlas and private Cloudflare R2 are supported. A private `.env` template is provided by `.env.example`; the companion loads `.env` at startup. Direct mode connects trusted devices without a separately hosted coordinator. Use **Cloud backup and restore** to back up an unlocked project, then list and restore it on another configured device with its original project password. Existing local projects are not uploaded automatically. See [setup, restore and safety behavior](docs/cloud-sync.md).
 
 ## Run a project
 
@@ -50,7 +56,7 @@ Select a saved project and click **Run / resume project** to continue. Completed
 
 **Stop** interrupts the current browser wait, saves the checkpoint and releases the project lock. Keep the panel open until it reports that stopping is complete. A generation already submitted to a website may continue there. Interrupted audio or visuals are retained for recovery before retrying. An official API request or render already in progress may finish before the companion can safely release the lock.
 
-To switch Chrome profiles, connect to the same companion and unlock the saved project. Click **Switch to this profile and resume**. It requests a stop from the previous local session and waits for the checkpoint and lock release. If the previous session is unresponsive, the panel offers a confirmed force release. Use that only after closing the previous session. Unsaved or submitted generations may need recovery. Drive-linked projects must finish syncing before the switch can proceed.
+To switch Chrome profiles, connect to the same companion and unlock the saved project. Click **Switch to this profile and resume**. It requests a stop from the previous local session and waits for the checkpoint and lock release. If the previous session is unresponsive, the panel offers a confirmed force release. Use that only after closing the previous session. Unsaved or submitted generations may need recovery. Cloud-linked projects must finish syncing before the switch can proceed.
 
 If a request was interrupted after submission and no output can be recovered, the workflow stops for review. Check the website for a completed generation before using **Reset item for retry** with its ID from `project-state.json`. Retrying can consume credits. Use `story`, `scenes`, `render`, a chunk ID, or a video-part ID. Completed stories and scene plans require a new project to change.
 
@@ -64,35 +70,23 @@ Create a project with a password of at least 12 characters. The companion genera
 
 All profiles paired to the same companion use the same storage directory. Set `FLOW_STUDIO_HOME` to a dedicated local directory if you want storage outside the repository. Existing projects can be protected with **Protect selected project**. Legacy projects remain accessible to paired profiles until protected. Project prompts and character profiles are saved with the project. Passwords are hashed using scrypt with a random salt; unlocked sessions are held in companion memory and expire after 12 hours or a restart. Local project files are readable by users with filesystem access. Protect the directory using OS permissions and disk encryption. Keep the pairing token private.
 
-## Optional Google Drive backup and device switching
+## Storage
 
-Drive is optional for same-device profile switching. For cloud sync, create a Google Cloud **Desktop app** OAuth client with the Drive API enabled. Set these environment variables in the terminal that starts the companion.
-
-~~~sh
-export GOOGLE_DRIVE_CLIENT_ID='your-desktop-client-id'
-export GOOGLE_DRIVE_CLIENT_SECRET='your-desktop-client-secret'
-export FLOW_STUDIO_VAULT_KEY='a-stable-random-secret-of-at-least-32-characters'
-node companion/server.js
-~~~
-
-Generate a vault key with `openssl rand -base64 32` and store it securely. Keep it stable on that device. The companion encrypts its OAuth refresh token with this key. Never commit credentials or the vault key. The default Google scope is `drive.file`. For access to folders created by another authorized user, this scope may be insufficient. If your organization permits broader access, set `GOOGLE_DRIVE_SCOPE=full` before connecting and explicitly consent to the full Drive scope. Changing scope requires reconnecting. Use the same OAuth application on participating devices, and ensure each Google account has access to the shared folder. Full Drive access is broad and may require Google verification for distributed applications.
-
-1. Reload the extension and restart the companion after updating code or environment variables. Open **Google Drive and project sharing**, click **Connect Google Drive**, and complete Google consent.
-2. Select and unlock a protected project, then click **Create Drive folder and back up**. The folder contains encrypted content-addressed files and snapshot manifests. Project IDs and file sizes remain visible in Drive metadata. Use **Open project folder** to manage Google Drive sharing. Share the project password separately with authorized users.
-3. On another device, configure and connect Drive, enter the folder ID and project password, then click **Restore project to this device**. Restore refuses to overwrite an existing local project. Select the restored project and resume.
-4. During a linked run, the companion holds a Drive lock and syncs on release. Local edits made through the extension are also synced periodically when idle while the companion retains an unlocked key. **Sync now** retries explicitly. The next run pulls a newer remote snapshot if the local copy is unchanged. If both copies changed, sync stops with a conflict; retain both copies and restore the remote version into a separate storage directory for manual reconciliation.
-
-Use **Check execution** and **Request pause** to monitor or request a pause from an authorized session. Pause takes effect at the next operation boundary. A running render finishes before the companion releases its lock. After a crash, use **Recover abandoned Drive lock** only after confirming all other devices have stopped. Retrying an uncertain generation may consume credits.
-
-**Allow offline runs** permits a linked project to continue from the local checkpoint when Drive is unreachable. Offline runs cannot verify remote locks or prevent duplicate work on other devices. Coordinate with other users first. The companion retries sync when connectivity returns and it still has the unlocked key. After restarting, unlock and use **Sync now** if necessary. Conflicting changes are never automatically merged.
-
-Drive snapshots are retained for recovery and can grow over time. Individual files larger than 256 MiB are currently rejected. Keep independent backups of the password and project data. The project password cannot be recovered from its verifier. Drive OAuth and multi-device behavior require a live Google account to verify in your environment.
-
-Setup references include [Google desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app), [Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth), and [Drive file uploads](https://developers.google.com/workspace/drive/api/guides/manage-uploads).
+MongoDB and Cloudflare R2 provide cloud sync. Google Drive integration has been removed. Existing local projects, credentials and previously created backups are retained. See [cloud sync](docs/cloud-sync.md).
 
 ## Development
 
-The extension checks the companion protocol on every connection. If it reports an outdated companion, stop the existing `node companion/server.js` process with Ctrl+C in its terminal, start it again with the same environment variables, and reload the extension at `chrome://extensions`. Reloading Chrome alone does not restart Node.js. Pause the project before restarting the companion.
+The approved migration is tracked in [the proposal](docs/refactor-proposal.md) and [implementation progress](docs/implementation-progress.md). The panel now uses React, TypeScript, Vite and Tailwind CSS with the existing automation modules and compatible FastAPI backend. Existing project files remain in their original locations. `node scripts/verify-existing-projects.js` performs a read-only inventory check.
+
+The Python companion now persists metadata and checkpoint history in `config/state.sqlite3` under the configured storage root. Existing JSON checkpoints remain compatible and media stays in place. The current workspace's three projects have been imported with a verified backup. See [SQLite migration and recovery](docs/sqlite-migration.md) for dry-run inspection, import, export and rollback commands. `npm run test:backend` tests both companion implementations and the SQLite recovery paths.
+
+The packaged React files in `ui/` are included, so reloading the existing unpacked extension activates the interface without a build step. Keep the same extension directory to preserve its identity and access to profile-local staging. Finish or stop an active workflow before reloading. Start the Python backend with `.venv/bin/python companion/server.py` after stopping the old companion.
+
+For UI development, use Node.js 20.19+ or 22.12+ and run `npm ci`, followed by `npm run build`. This type-checks the TypeScript components and builds the packaged panel. `npm run dev` watches and rebuilds the UI without a development server. Reload the panel after changes. `npm test` runs the existing Node tests. `npm run test:ui` runs isolated browser tests using an installed Google Chrome and simulated services. These tests do not use saved projects or generation credits.
+
+React components live in `apps/extension/src/ui/`. A compatibility bridge loads the existing workflow modules once after the form controls mount. The mounted form subtree keeps native values and handlers stable while React renders live task progress. The previous interface remains available at `panel-legacy.html` for recovery. This phase does not change the storage schema, credentials or cloud configuration.
+
+The extension checks the companion protocol on every connection. If it reports an outdated companion, pause the project and stop the existing companion with Ctrl+C in its terminal. Start `.venv/bin/python companion/server.py` with the same environment variables and storage directory, then reconnect. Reloading Chrome alone does not restart the backend.
 
 Run `node --test tests/*.test.js` for the dynamic-plan and local companion integration tests. The companion test uses a temporary loopback port and directory. Full browser automation and FFmpeg rendering require the corresponding services and tools on the host.
 

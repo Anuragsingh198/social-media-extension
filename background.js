@@ -69,7 +69,7 @@ async function trustedType(tabId,text) {
 }
 
 // Downloads & trusted clicks are done here because content scripts cannot use chrome.downloads or chrome.debugger.
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+function handleStudioMessageInner(msg, sender, sendResponse) {
   if(msg.type==='saveAudioVersionMarker' && sender.tab) {
     (async()=>{
       try {
@@ -174,4 +174,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     trustedClick(sender.tab.id, msg.x, msg.y).then(sendResponse);
     return true;
   }
-});
+}
+// Content callbacks are fenced to the command that launched them. Late callbacks
+// from a previous profile/run cannot borrow a replacement run's lease.
+function handleStudioMessage(msg,sender,sendResponse) {
+  const writes=new Set(['storeAsset','storeTextResponse','saveAudioVersionMarker','audioEditorDiagnostic','collectAudioDownload','trustedClick','trustedType']);
+  if(sender.tab && writes.has(msg.type) && msg.projectId) {
+    (async()=>{
+      try {
+        const health=await Companion.json('/v1/health');
+        if(health.backendWorkflows) await Companion.post('/v1/workflow/validate',{project:msg.projectId,command:msg.workflowCommand || null});
+        if(!handleStudioMessageInner(msg,sender,sendResponse)) sendResponse({ok:false,error:'Unsupported browser callback.'});
+      } catch(e) {sendResponse({ok:false,error:e.message});}
+    })();
+    return true;
+  }
+  return handleStudioMessageInner(msg,sender,sendResponse);
+}
+chrome.runtime.onMessage.addListener(handleStudioMessage);
+importScripts('studio-timing.js','visual-plan.js','json-repair.js','packages/domain/src/plans.js',
+  'apps/extension/src/adapters/browser.js','apps/extension/src/services/assets.js',
+  'apps/extension/src/services/workflow-core.js','apps/extension/src/services/workflow-worker.js');
