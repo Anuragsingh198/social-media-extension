@@ -1,9 +1,10 @@
 (() => {
-  if (window.__flowStudioAssistantVersion === 'version-guard-11') return;
-  window.__flowStudioAssistantVersion = 'version-guard-11';
+  if (window.__flowStudioAssistantVersion === 'version-guard-12') return;
+  window.__flowStudioAssistantVersion = 'version-guard-12';
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let stopRequested = false;
+  let activeTaskId=null;
 
   const report = (text, extra = {}) => {
     try {
@@ -48,6 +49,7 @@
     await sleep(420);
     cur.style.transform = 'translate(-50%,-50%) scale(0.75)';
     await sleep(80);
+    if(stopRequested) throw new Error('Stopped');
     let clicked = false;
     try {
       if (chrome.runtime?.id) {
@@ -212,8 +214,10 @@
       const beforeText = getLastAssistantText(site);
       report(`Sending ${task} prompt to ${site}...`);
       await moveAndClick(box);
+      if(stopRequested) throw new Error('Stopped');
       typeInto(box, promptText);
       await sleep(500);
+      if(stopRequested) throw new Error('Stopped');
       const btn = (cfg.button && document.querySelector(cfg.button.selector)) || autoFindButton(site, box);
       if (!btn) throw new Error(`${site} Send button not found on this page.`);
       await moveAndClick(btn);
@@ -507,6 +511,7 @@
 
       report(`Sending chunk ${chunkIndex} to ElevenLabs...`);
       const verifiedBox=await typeCompleteAudioText(box,text,projectId,outputPath);
+      if(stopRequested) throw new Error('Stopped');
       const btn = (cfg.button && document.querySelector(cfg.button.selector)) || autoFindButton('elevenlabs', verifiedBox);
       if (!btn) throw new Error('ElevenLabs Generate button not found on this page.');
       const existing=versionEntries();
@@ -515,6 +520,7 @@
         signatures:Object.fromEntries(existing.map(e=>[e.number,e.signature])),
         player:playerSignature(),startedAt:Date.now()};
       await saveVersionMarker(projectId,outputPath,marker);
+      if(stopRequested) throw new Error('Stopped');
       submitted=true;
       await moveAndClick(btn);
       report('Waiting for a new ElevenLabs version for chunk '+chunkIndex+'...');
@@ -532,26 +538,33 @@
   }
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    function runOwnedTask(task) {
+      if(activeTaskId) {sendResponse({ok:false,error:'Another browser task is running.',submitted:false});return;}
+      activeTaskId=msg.taskId || 'legacy';
+      task().then(sendResponse,e=>sendResponse({ok:false,error:e.message})).finally(()=>{activeTaskId=null;});
+    }
     if(msg.type==='studioReadClaudeResponse') {
       sendResponse({ok:true,text:claudeResponseText(),streaming:isStreaming('claude')});return true;
     }
     if (msg.type === 'studioRunText') {
-      runTextTask(msg.site, msg.prompt, msg.task, msg.projectId).then(sendResponse);
+      runOwnedTask(()=>runTextTask(msg.site, msg.prompt, msg.task, msg.projectId));
       return true;
     }
     if(msg.type==='recoverSelectedVersion') {
+      if(!activeTaskId) stopRequested=false;
       recoverSelectedVersion(msg.text,msg.outputPath,msg.projectId,msg.number).then(sendResponse);
       return true;
     }
     if(msg.type==='recoverElevenLabsAudio') {
+      if(!activeTaskId) stopRequested=false;
       recoverElevenLabsAudio(msg.text,msg.outputPath,msg.projectId,msg.marker).then(sendResponse);
       return true;
     }
     if (msg.type === 'studioRunAudio') {
-      runElevenLabs(msg.text, msg.title, msg.chunkIndex, msg.sceneNumber, msg.outputPath, msg.voiceLabel, msg.projectId).then(sendResponse);
+      runOwnedTask(()=>runElevenLabs(msg.text, msg.title, msg.chunkIndex, msg.sceneNumber, msg.outputPath, msg.voiceLabel, msg.projectId));
       return true;
     }
-    if (msg.type === 'studioStop') stopRequested = true;
+    if (msg.type === 'studioStop' && (!msg.taskId || msg.taskId===activeTaskId)) stopRequested = true;
     sendResponse({ ok: true });
   });
 })();

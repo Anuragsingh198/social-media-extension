@@ -4,13 +4,49 @@ globalThis.StudioVisuals = (() => {
 Chunk ID: {{chunk}}
 Visual style and character references: {{style}}
 Requested media mode: {{mode}}
-Target seconds per visual: {{seconds}} (a pacing guide, adjust for natural story beats).
+Target seconds per visual: {{seconds}}. Each image or video clip must cover at most 10 seconds of audio.
 Scenes with measured audio durations:
 {{scenes}}
 
 Return only JSON in this form:
-{"chunkId":"{{chunk}}","scenes":[{"id":"scene_001","shots":[{"narration":"verbatim consecutive words from the scene","type":"image","prompt":"Detailed standalone Flow prompt"}]}]}
-Keep scene IDs and order. Partition each scene's narration verbatim across its shots, with no missing or repeated words. Decide the number of shots from the actual duration and changes in action, setting or emphasis. Split scenes longer than twice the target into multiple shots, using sentence or clause boundaries. Use image for every shot in image mode, video for every shot in video mode. In mixed mode choose image by default and video when motion adds value. Each prompt should describe the visible subject, action or pose, setting, framing, lighting and consistent character appearance. For video prompts describe motion. Maintain continuity across shots. Return valid JSON with straight double quotes.`;
+{"chunkId":"{{chunk}}","scenes":[{"id":"scene_001","shots":[{"narration":"verbatim consecutive words from the scene","type":"video","prompt":"Detailed standalone Flow prompt","continuity":{"camera":"angle, framing and movement","character_state":"appearance, position, clothing and props","environment":"location, lighting and background","action_start":"opening state","action_end":"ending state","transition":"connection to next shot"}}]}]}
+Keep scene IDs and order. Partition each scene's narration verbatim across its shots, with no missing or repeated words. Use the measured audio duration to plan images and video clips of at most 10 seconds. A 35-second sequence needs four connected clips of about 10, 10, 10 and 5 seconds. Split at natural speech or action boundaries where possible. The extension calculates final timestamps from the audio. Use image for every shot in image mode, video for every shot in video mode. In mixed mode choose image or video according to the story. Each prompt must describe the visible subject, action, camera angle and movement, setting, lighting, props and consistent character appearance. For images, capture the exact narrated moment as a still with a specific pose, expression and composition. For video, describe motion and the starting and ending state. Carry the previous clip's ending pose, camera, lighting and action into the next clip when the scene continues. Return valid JSON with straight double quotes.`;
+  const videoInstructions=`For animated video, each Flow clip covers at most 10 seconds of the measured narration. Split longer sequences into connected clips, for example 35 seconds into 10 + 10 + 10 + 5 seconds. Keep narration verbatim and in order. Include continuity fields camera, character_state, environment, action_start, action_end and transition. Preserve character identity, clothing, props, screen direction, lighting and location across connected clips. Describe how each clip begins from the preceding ending state. The extension computes final timing from audio.`;
+  const imageInstructions=`For still images, plan a distinct image for each meaningful narration window, up to 10 seconds per image and using the requested target duration. Match the exact words and visible moment in each window. Describe the pose, expression, composition, camera angle, lighting, setting and props. Keep character appearance and scene continuity consistent across images and adjacent video clips. Include continuity fields camera, character_state, environment, action_start, action_end and transition. For a still, describe the captured moment in these fields. Preserve narration verbatim and in order. In mixed mode choose image or video per shot.`;
+  function visualWindows(start,end,type,target=10,legacy=false) {
+    if(!['image','video'].includes(type)) throw new Error('Invalid visual type.');
+    if(type==='image' && legacy) return [{start,end,duration:end-start}];
+    return clipWindows(start,end,type==='image'?Math.min(10,target):10);
+  }
+  function clipWindows(start,end,maxSeconds=10) {
+    if(!Number.isFinite(start) || !Number.isFinite(end) || end<start || !Number.isFinite(maxSeconds) || maxSeconds<=0)
+      throw new Error('Invalid clip timing.');
+    const limit=Math.min(10,maxSeconds),windows=[];
+    for(let at=start;end-at>0.000001;) {
+      const next=Math.min(end,at+limit);
+      windows.push({start:at,end:next,duration:next-at});at=next;
+    }
+    return windows;
+  }
+  function narrationSlice(text,from,to,timing=null) {
+    const words=String(text).trim().split(/\s+/).filter(Boolean);
+    let a=Math.max(0,Math.min(words.length,Math.round(from*words.length)));
+    let b=Math.max(a,Math.min(words.length,Math.round(to*words.length)));
+    if(timing?.alignment?.characters?.join('')===timing?.chunkText && Number.isInteger(timing?.offset)) {
+      const times=timing.alignment.character_start_times_seconds || [], starts=[];let cursor=timing.offset;
+      for(const word of words) {
+        const match=findTextRange(timing.chunkText,word,cursor);
+        if(!match || !Number.isFinite(times[match.start])) break;
+        starts.push(times[match.start]);cursor=match.end;
+      }
+      if(starts.length===words.length && starts.length) {
+        const nearest=t=>starts.reduce((best,v,i)=>Math.abs(v-t)<Math.abs(starts[best]-t)?i:best,0);
+        a=from<=0?0:nearest(timing.start);
+        b=to>=1?words.length:Math.max(a,nearest(timing.end));
+      }
+    }
+    return words.slice(a,b).join(' ');
+  }
   const norm=s=>String(s).replace(/[“”]/g,'"').replace(/[‘’]/g,"'").replace(/\s+/g,' ').trim();
   function findTextRange(text,phrase,from=0) {
     let normalized='',offsets=[],space=false;
@@ -48,7 +84,7 @@ Keep scene IDs and order. Partition each scene's narration verbatim across its s
     return boundaries;
   }
   const stoppedResponse=s=>/^you stopped claude['’]s response[.!]?$/i.test(String(s).trim());
-  function validate(plan,chunk,mode,scenes=null,target=6) {
+  function validate(plan,chunk,mode,scenes=null,target=6,requireContinuity=false) {
     if(!plan || plan.chunkId!==chunk.id || !Array.isArray(plan.scenes) || plan.scenes.length!==chunk.scenes.length)
       throw new Error('Visual plan does not match '+chunk.id+'.');
     for(let i=0;i<chunk.scenes.length;i++) {
@@ -56,12 +92,20 @@ Keep scene IDs and order. Partition each scene's narration verbatim across its s
       if(scene.id!==source.id || !Array.isArray(scene.shots) || !scene.shots.length ||
         norm(scene.shots.map(s=>s.narration).join(' '))!==norm(source.narration))
         throw new Error('Visual shots must partition '+source.id+' in order.');
-      if(scenes?.[i]?.duration>target*2 && scene.shots.length<2)
+      const limit=mode==='image'?Math.min(10,target):10;
+      if(scenes?.[i]?.duration>limit*2 && scene.shots.length<2)
         throw new Error('Split long scene '+source.id+' into multiple visual shots.');
+      if(requireContinuity && Number.isFinite(scenes?.[i]?.duration) &&
+        scene.shots.length<Math.ceil((scenes[i].duration-0.001)/limit))
+        throw new Error('Add distinct visual shots to cover the timing of '+source.id+'.');
       for(const shot of scene.shots) {
         if(typeof shot.narration!=='string' || !norm(shot.narration) || typeof shot.prompt!=='string' || !norm(shot.prompt) ||
           !['image','video'].includes(shot.type) || (mode!=='mixed' && shot.type!==mode))
           throw new Error('Invalid visual shot in '+source.id+'.');
+        if(requireContinuity &&
+          ['camera','character_state','environment','action_start','action_end','transition']
+            .some(key=>typeof shot.continuity?.[key]!=='string' || !shot.continuity[key].trim()))
+          throw new Error('Missing visual continuity details in '+source.id+'.');
       }
     }
     return plan;
@@ -86,5 +130,5 @@ Keep scene IDs and order. Partition each scene's narration verbatim across its s
       const result={...shot,start:previous,end,duration:end-previous}; previous=end;return result;
     });
   }
-  return {validate,place,findTextOffset,findTextRange,timedBoundaries,defaultPrompt,stoppedResponse};
+  return {validate,place,findTextOffset,findTextRange,timedBoundaries,clipWindows,visualWindows,narrationSlice,defaultPrompt,videoInstructions,imageInstructions,stoppedResponse};
 })();

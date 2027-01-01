@@ -23,12 +23,16 @@ test('local companion persists and verifies project files',async()=>{
       catch {await new Promise(r=>setTimeout(r,30));}
     }
     const headers={'X-Flow-Token':token};
-    assert.equal((await fetch(base+'/v1/health',{headers})).headers.get('X-Flow-Studio-Protocol'),'2');
+    assert.equal((await fetch(base+'/v1/health',{headers})).headers.get('X-Flow-Studio-Protocol'),'4');
     assert.equal((await fetch(base+'/v1/projects')).status,401);
     const put=await fetch(base+'/v1/file/projects/test-1/story.md',{method:'PUT',headers,body:'# Story\n\nHello.'});
     assert.equal(put.status,200);assert.equal((await put.json()).size,15);
     const get=await fetch(base+'/v1/file/projects/test-1/story.md',{headers});
     assert.equal(await get.text(),'# Story\n\nHello.');
+    const head=await fetch(base+'/v1/file/projects/test-1/story.md',{method:'HEAD',headers});
+    assert.equal(head.status,200);assert.equal(head.headers.get('content-length'),'15');
+    assert.equal(await head.text(),'');
+    assert.equal((await fetch(base+'/v1/file/projects/test-1/missing.mp4',{method:'HEAD',headers})).status,404);
     const list=await fetch(base+'/v1/list?prefix=projects%2Ftest-1',{headers});
     assert.ok((await list.json()).some(f=>f.path==='projects/test-1/story.md'));
     assert.equal((await fetch(base+'/v1/file/config/companion-token',{headers})).status,400);
@@ -50,11 +54,17 @@ test('local companion persists and verifies project files',async()=>{
     assert.equal((await fetch(privateFile,{method:'PUT',headers:authorized,body:'blocked'})).status,409);
     const leased={...authorized,'X-Project-Lease':lease.lease};
     assert.equal((await postAccess('keepalive',{id:'private-1'},leased)).status,200);
+    assert.equal((await (await postAccess('takeover',{id:'private-1'},authorized)).json()).waiting,true);
+    assert.equal((await (await postAccess('renew',{id:'private-1'},leased)).json()).stopRequested,true);
     assert.equal((await (await postAccess('monitor',{id:'private-1'},authorized)).json()).active,true);
     assert.equal((await (await postAccess('pause',{id:'private-1'},authorized)).json()).requested,true);
     assert.equal((await (await postAccess('renew',{id:'private-1'},leased)).json()).pauseRequested,true);
     assert.equal((await fetch(privateFile,{method:'PUT',headers:leased,body:'updated'})).status,200);
     assert.equal((await postAccess('release',{id:'private-1'},leased)).status,200);
+    const oldLease=await (await postAccess('lease',{id:'private-1'},authorized)).json();
+    const oldOwner={...authorized,'X-Project-Lease':oldLease.lease};
+    assert.equal((await (await postAccess('takeover',{id:'private-1',force:true,confirm:'private-1'},authorized)).json()).ready,true);
+    assert.equal((await fetch(privateFile,{method:'PUT',headers:oldOwner,body:'stale'})).status,409);
     assert.equal((await postAccess('lock',{id:'private-1'},authorized)).status,200);
     assert.equal((await fetch(privateFile,{headers:authorized})).status,403);
     assert.equal((await postAccess('unlock',{id:'private-1',password:'a sufficiently long password'})).status,200);

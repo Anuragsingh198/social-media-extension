@@ -2,6 +2,19 @@
 const projectRoot=id=>'projects/'+id+'/';
 let currentState=null, control='run', busy=false, health=null, flowResolve=null;
 let leaseLost=false;
+let activeBrowserTask=null;
+async function browserTask(tabId,message) {
+  if(control!=='run' || leaseLost) return {ok:false,submitted:false,error:'Stopped before submission.'};
+  const taskId=crypto.randomUUID();
+  activeBrowserTask={tabId,taskId};
+  try {return await chrome.tabs.sendMessage(tabId,{...message,taskId});}
+  finally {if(activeBrowserTask?.taskId===taskId) activeBrowserTask=null;}
+}
+async function interruptCurrentWait() {
+  const task=activeBrowserTask;
+  if(task) await chrome.tabs.sendMessage(task.tabId,{type:'studioStop',taskId:task.taskId}).catch(()=>{});
+  if(studioFlowRunId) await send({type:'stop',runId:studioFlowRunId});
+}
 function startLeaseChannel(id) {
   let port=null,closed=false,retry=null;
   function connect() {
@@ -54,6 +67,41 @@ function showProjectActions(mode) {
 }
 let visualObserver=null;
 const visualUrls=new Set();
+let previewUrl=null, previewProject=null, previewGeneration=0;
+function clearFinalPreview() {
+  previewGeneration++;
+  const player=$('finalPlayer');
+  player.pause();player.removeAttribute('src');player.load();player.hidden=true;
+  $('finalDownload').hidden=true;$('finalDownload').removeAttribute('href');
+  if(previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl=null;previewProject=null;
+  $('finalPreview').hidden=true;$('previewStatus').textContent='';
+  $('btnPreviewFinal').disabled=false;$('btnPreviewFinal').textContent='Watch video';
+}
+function offerFinalPreview(id) {
+  if(value('projectSelect')!==id) return;
+  if(previewProject===id && !$('finalPreview').hidden) return;
+  clearFinalPreview();previewProject=id;$('finalPreview').hidden=false;
+}
+$('btnPreviewFinal').onclick=async()=>{
+  const id=previewProject, generation=previewGeneration;
+  if(!id || value('projectSelect')!==id) return;
+  const button=$('btnPreviewFinal'),status=$('previewStatus'),player=$('finalPlayer');
+  if(previewUrl) {player.hidden=false;player.play().catch(()=>{});return;}
+  button.disabled=true;status.textContent='Loading finished video…';
+  try {
+    const blob=await Companion.get(projectRoot(id)+'output/final.mp4');
+    if(generation!==previewGeneration || value('projectSelect')!==id) return;
+    previewUrl=URL.createObjectURL(blob.slice(0,blob.size,'video/mp4'));
+    player.src=previewUrl;player.hidden=false;
+    $('finalDownload').href=previewUrl;$('finalDownload').hidden=false;
+    button.textContent='Play video';status.textContent='Use the player controls to pause or seek.';
+    player.play().catch(()=>{});
+  } catch(e) {
+    if(generation===previewGeneration) status.textContent='Could not load video: '+e.message;
+  } finally {if(generation===previewGeneration) button.disabled=false;}
+};
+if(typeof window!=='undefined') window.addEventListener('pagehide',()=>{if(previewUrl) URL.revokeObjectURL(previewUrl);});
 function clearVisualReview() {
   visualObserver?.disconnect();visualObserver=null;
   for(const url of visualUrls) URL.revokeObjectURL(url);
@@ -89,6 +137,8 @@ function appendVisualReview(shot,project=currentState.id) {
   $('visualRows').append(row);
 }
 const pathFor=(rel)=>projectRoot(currentState.id)+rel;
+const withImageInstructions=text=>text.includes(StudioVisuals.imageInstructions)?text:text+'\n\n'+StudioVisuals.imageInstructions;
+const withVideoInstructions=text=>text.includes(StudioVisuals.videoInstructions)?text:text+'\n\n'+StudioVisuals.videoInstructions;
 async function checkpoint(message) {
   if(message) {
     const entry=new Date().toISOString()+' '+message;
@@ -102,17 +152,17 @@ async function checkpoint(message) {
 async function boundary() {
   if(leaseLost) throw new Error('Project lease expired. Check the current task before resuming.');
   if(control!=='run') {
-    currentState.status=control==='pause'?'paused':'stopped';
+    currentState.status=control==='pause' || control==='handoff'?'paused':'stopped';
     await checkpoint('Workflow '+currentState.status+'.');
     throw new Error('Workflow '+currentState.status+'.');
   }
 }
 async function loadPrompts() {
   $('storyPrompt').value=await Companion.text('prompts/story-generation.md');
-  $('scenePrompt').value=await Companion.text('prompts/scene-generation.md');
+  $('scenePrompt').value=withImageInstructions(withVideoInstructions(await Companion.text('prompts/scene-generation.md')));
   if(!await Companion.exists('prompts/visual-generation.md'))
     await Companion.write('prompts/visual-generation.md',StudioVisuals.defaultPrompt,'text/markdown');
-  $('visualPrompt').value=await Companion.text('prompts/visual-generation.md');
+  $('visualPrompt').value=withImageInstructions(withVideoInstructions(await Companion.text('prompts/visual-generation.md')));
 }
 async function ensureProjectPrompts() {
   for(const name of ['story-generation.md','scene-generation.md','visual-generation.md']) {
@@ -135,7 +185,7 @@ async function connect() {
   $('connectionStatus').textContent=health.ffmpeg?'Connected · FFmpeg ready':'Connected · FFmpeg missing';
   await loadPrompts(); await refreshProjects();
   const prefs=await Companion.json('/v1/file/memory/preferences.json').catch(()=>null);
-  if(prefs) applyPrefs(prefs);
+  if(prefs && Object.keys(prefs).length) applyPrefs(prefs);
   studioLog('Local companion connected.');
 }
 function preferences() {
@@ -143,9 +193,9 @@ function preferences() {
   try {settings=JSON.parse(value('voiceSettings') || '{}');} catch {throw new Error('Voice settings must be valid JSON.');}
   if(!settings || Array.isArray(settings) || typeof settings!=='object') throw new Error('Invalid voice settings.');
   const clipSeconds=Number(value('clipSeconds'));
-  if(!Number.isFinite(clipSeconds) || clipSeconds<1 || clipSeconds>60) throw new Error('Clip length must be 1–60 seconds.');
+  if(!Number.isFinite(clipSeconds) || clipSeconds<1 || clipSeconds>10) throw new Error('Clip length must be 1–10 seconds.');
   const visualSeconds=Number(value('visualSeconds'));
-  if(!Number.isFinite(visualSeconds) || visualSeconds<2 || visualSeconds>60) throw new Error('Visual target must be 2–60 seconds.');
+  if(!Number.isFinite(visualSeconds) || visualSeconds<2 || visualSeconds>10) throw new Error('Visual target must be 2–10 seconds.');
   return {ratio:value('studioRatio'),clipSeconds,visualMode:value('visualMode'),visualSeconds,voiceId:value('voiceId'),voiceLabel:value('voiceLabel'),
     voiceSettings:settings,reuseCharacters:$('reuseCharacters').checked,burnSubtitles:$('burnSubtitles').checked,
     retryChecks:Math.max(0,Math.min(5,Number(value('retryCount'))||0)),
@@ -260,6 +310,10 @@ async function paidPost(route,data) {
   }
 }
 async function writer(prompt,task) {
+  if(control!=='run') {
+    if(['story','scenes'].includes(task)) currentState.operations[task]='pending';
+    await boundary();
+  }
   if(health.claudeApi) {
     const result=await paidPost('/v1/claude',{prompt,project:currentState.id,task});
     if(!result.text) throw new Error('Claude returned no text.');
@@ -267,7 +321,8 @@ async function writer(prompt,task) {
   }
   const tab=await siteTab('claude');
   await chrome.scripting.executeScript({target:{tabId:tab.id},files:['assistant.js']});
-  const result=await chrome.tabs.sendMessage(tab.id,{type:'studioRunText',site:'claude',task,prompt,projectId:currentState.id});
+  const result=await browserTask(tab.id,{type:'studioRunText',site:'claude',task,prompt,projectId:currentState.id});
+  if(!result?.ok && control!=='run' && ['story','scenes'].includes(task)) currentState.operations[task]='pending';
   if(!result?.ok) throw new Error(result?.error || 'Claude did not respond.');
   return result.resultText;
 }
@@ -303,7 +358,10 @@ function validatePlan(plan,story) {
 function sceneMarkdown(plan) {
   const sections=plan.chunks.map(c=>'## '+c.id+'\n\n'+c.text+'\n\n'+c.scenes.map(s=>
     '### '+s.id+'\n\n'+['narration','estimated_seconds','visual_description','flow_prompt','characters','environment','camera','emotion','transition']
-      .map(k=>'**'+k+'**\n\n'+s[k]).join('\n\n')).join('\n\n')).join('\n\n');
+      .map(k=>'**'+k+'**\n\n'+s[k]).join('\n\n')+
+      (s.sequence_id?'\n\n**sequence_id**\n\n'+s.sequence_id:'')+
+      (s.continuity?'\n\n**continuity**\n\n'+JSON.stringify(s.continuity,null,2):'')
+    ).join('\n\n')).join('\n\n');
   return '# Scene breakdown\n\n'+sections+'\n\n```flow-scenes-json\n'+JSON.stringify(plan,null,2)+'\n```\n';
 }
 function parseSceneMarkdown(md,story) {
@@ -339,6 +397,8 @@ async function generatePlan() {
     const story=await Companion.text(pathFor('story.md'));
     const template=await Companion.text(pathFor('prompts/scene-generation.md'));
     let prompt=fill(template,{title:currentState.title,story});
+    prompt=withImageInstructions(prompt);
+    if(['video','mixed'].includes(currentState.settings.visualMode)) prompt=withVideoInstructions(prompt);
     if(currentState.settings.reuseCharacters) {
       const file=pathFor('assets/character-profile.json');
       if(await Companion.exists(file))
@@ -420,6 +480,9 @@ async function ensureAudio(chunk) {
   const base=assetBase(chunk.id);
   entry=currentState.audio[chunk.id]={status:'inflight',base};
   await checkpoint('Generating audio '+chunk.id+'.');
+  if(control!=='run') {
+    delete currentState.audio[chunk.id];await boundary();
+  }
   let file;
   if(health.elevenLabsApi) {
     if(!currentState.settings.voiceId) throw new Error('Set an ElevenLabs voice ID for API mode.');
@@ -432,7 +495,7 @@ async function ensureAudio(chunk) {
   } else {
     const tab=await siteTab('elevenlabs');
     await chrome.scripting.executeScript({target:{tabId:tab.id},files:['assistant.js']});
-    const result=await chrome.tabs.sendMessage(tab.id,{type:'studioRunAudio',text:chunk.text,title:currentState.title,
+    const result=await browserTask(tab.id,{type:'studioRunAudio',text:chunk.text,title:currentState.title,
       chunkIndex:Object.keys(currentState.audio).indexOf(chunk.id)+1,outputPath:'audio/'+base,voiceLabel:currentState.settings.voiceLabel,projectId:currentState.id});
     if(result?.ok===false && result.submitted===false) {
       delete currentState.audio[chunk.id];
@@ -472,7 +535,7 @@ async function timeline(plan) {
   await Companion.write(pathFor('assets/timeline.json'),JSON.stringify({duration:cursor,scenes},null,2),'application/json');
   return {scenes,audio,duration:cursor};
 }
-async function ensureVisual(id,kind,prompt,number) {
+async function ensureVisual(id,kind,prompt,number,displayDuration) {
   const folder=kind==='image'?'images':'videos';
   let entry=currentState.video[id];
   if(entry?.status==='done') {
@@ -485,7 +548,8 @@ async function ensureVisual(id,kind,prompt,number) {
     if(found) {
       const file=found.path.slice(projectRoot(currentState.id).length);
       entry=currentState.video[id]={status:'done',base:entry.base || assetBase(id),file,kind,
-        ...(kind==='video'?{duration:(await probe(file)).duration}:{})};
+        ...(kind==='video'?{duration:(await probe(file)).duration}:{}),
+        ...(Number.isFinite(entry.displayDuration)?{displayDuration:entry.displayDuration}:{})};
       await checkpoint('Recovered '+id+'.');return entry;
     }
     throw new Error(id+' may already have been submitted. Check Flow and reset this item to retry.');
@@ -493,18 +557,20 @@ async function ensureVisual(id,kind,prompt,number) {
   await boundary();
   await prepareFlowVideo(kind);
   const base=assetBase(id);
-  entry=currentState.video[id]={status:'inflight',base,kind};
+  entry=currentState.video[id]={status:'inflight',base,kind,
+    ...(kind==='image' && Number.isFinite(displayDuration)?{displayDuration}:{})};
   await checkpoint('Generating '+kind+' '+id+'.');
   let resolve;
   const finished=new Promise(r=>{resolve=r;});
   studioFlowRunId=crypto.randomUUID();
   globalThis.flowCompletion=resolve;
   try {
-    const accepted=await send({type:'start',runId:studioFlowRunId,scenes:[{scene:number,title:currentState.title,type:kind,
+    if(control==='stop') {delete currentState.video[id];await checkpoint('Stopped before submitting '+id+'.');await boundary();}
+    const response=await chrome.tabs.sendMessage(flowTabId,{type:'start',runId:studioFlowRunId,scenes:[{scene:number,title:currentState.title,type:kind,
       outputPath:folder+'/'+base,projectId:currentState.id,prompt}],
       opts:{folder:currentState.title,retries:0,gap:0,stallTimeout:120,maxWait:600,settle:4,minSize:250,
         requireVideoMode:kind==='video',requireImageMode:kind==='image'}});
-    if(!accepted) throw new Error('Flow did not accept '+id+'. Check the Flow Queue log.');
+    if(!response?.ok) throw new Error(response?.error || 'Flow did not accept '+id+'. Check the Flow Queue log.');
     const result=await finished;
     if(!result.success) {
       if(result.submitted===false) {
@@ -576,14 +642,28 @@ async function visualPlanFor(chunk,scenes,plan) {
   await boundary();
   const template=await Companion.text(pathFor('prompts/visual-generation.md'));
   const input=scenes.map(s=>({id:s.id,narration:s.narration,seconds:s.duration,visual_description:s.visual_description,
-    flow_prompt:s.flow_prompt,characters:s.characters,environment:s.environment,camera:s.camera,emotion:s.emotion}));
+    flow_prompt:s.flow_prompt,characters:s.characters,environment:s.environment,camera:s.camera,emotion:s.emotion,
+    sequence_id:s.sequence_id,continuity:s.continuity,transition:s.transition,
+    clip_windows:StudioVisuals.visualWindows(s.start,s.end,mode==='image'?'image':'video',
+      Math.min(10,currentState.settings.visualSeconds || 10)).map(w=>({
+      start_seconds:w.start-s.start,end_seconds:w.end-s.start,duration_seconds:w.duration,
+      narration:StudioVisuals.narrationSlice(s.narration,(w.start-s.start)/s.duration,(w.end-s.start)/s.duration)
+    }))}));
   const prompt=fill(template,{chunk:chunk.id,style:JSON.stringify({style:plan.style,characters:plan.characters}),
-    mode,seconds:currentState.settings.visualSeconds || 6,scenes:JSON.stringify(input)});
+    mode,seconds:Math.min(10,currentState.settings.visualSeconds || 10),scenes:JSON.stringify(input)});
+  let finalPrompt=withImageInstructions(prompt);
+  if(mode==='video' || mode==='mixed') finalPrompt=withVideoInstructions(finalPrompt);
+  finalPrompt+='\nUse the supplied clip_windows as the timing guide. Split narration into separate shots at natural boundaries near these windows. Write a distinct Flow prompt and continuity states for each visual shot. Preserve the complete narration in order. In mixed mode adapt the windows to the chosen media type.';
   await Companion.write(pathFor('assets/visuals-response.txt'),'','text/plain');
   currentState.visualPlans[chunk.id]='inflight';await checkpoint('Planning visuals for '+chunk.id+'.');
   let raw,result;
-  try {raw=await writer(prompt,'visuals');}
+  try {raw=await writer(finalPrompt,'visuals');}
   catch(e) {
+    if(control!=='run') {
+      delete currentState.visualPlans[chunk.id];
+      await checkpoint('Visual planning stopped. Request it again when resuming '+chunk.id+'.');
+      throw e;
+    }
     if(e.message.includes('response did not finish within the time limit')) {
       const recovered=await recoverBrowserVisual(chunk,scenes,mode);
       if(recovered) return recovered;
@@ -596,27 +676,61 @@ async function visualPlanFor(chunk,scenes,plan) {
   }
   await Companion.write(pathFor('assets/visuals-response.txt'),raw);
   await Companion.write(pathFor('assets/visuals-'+chunk.id+'-response.txt'),raw);
-  try {result=StudioVisuals.validate(asJson(raw),chunk,mode,scenes,currentState.settings.visualSeconds || 6);}
+  try {result=StudioVisuals.validate(asJson(raw),chunk,mode,scenes,currentState.settings.visualSeconds || 6,true);}
   catch(e) {
     await boundary();
-    raw=await writer(prompt+'\n\nCorrect this validation error: '+e.message+'\nPrevious response:\n'+raw,'visuals');
+    raw=await writer(finalPrompt+'\n\nCorrect this validation error: '+e.message+'\nPrevious response:\n'+raw,'visuals');
     await Companion.write(pathFor('assets/visuals-response.txt'),raw);
-    result=StudioVisuals.validate(asJson(raw),chunk,mode,scenes,currentState.settings.visualSeconds || 6);
+    result=StudioVisuals.validate(asJson(raw),chunk,mode,scenes,currentState.settings.visualSeconds || 6,true);
   }
   await Companion.write(file,JSON.stringify(result,null,2),'application/json');
   currentState.visualPlans[chunk.id]='done';await checkpoint('Saved visual plan for '+chunk.id+'.');
   return result;
 }
 async function generateVisuals(plan,tl) {
-  const segments=[], shotsTimeline=[];let number=0,chunkStart=0;
+  const segments=[], shotsTimeline=[];let number=0,chunkStart=0,previousVisual=null;
   clearVisualReview();
   for(const chunk of plan.chunks) {
     await boundary();
     const scenes=tl.scenes.filter(s=>s.chunkId===chunk.id);
     const visualPlan=await visualPlanFor(chunk,scenes,plan);
+    const clipPlanFile=pathFor('assets/clip-plan_'+chunk.id+'.json');
+    const oldClipPlan=await Companion.exists(clipPlanFile)?JSON.parse(await Companion.text(clipPlanFile)):null;
+    const clipPlan=Array.isArray(oldClipPlan?.clips)?oldClipPlan.clips:[];
     const audio=currentState.audio[chunk.id];
     const alignmentFile=pathFor('subtitles/'+(audio.base || chunk.id)+'-alignment.json');
     const alignment=await Companion.exists(alignmentFile)?JSON.parse(await Companion.text(alignmentFile)):null;
+    const imageTarget=Math.min(10,currentState.settings.visualSeconds || 10);
+    const legacyImage=id=>!!currentState.video[id] && !Number.isFinite(currentState.video[id].displayDuration);
+    const visualWindows=(shot,id,start=shot.start)=>StudioVisuals.visualWindows(start,shot.end,shot.type,
+      imageTarget,shot.type==='image' && legacyImage(id));
+    const visualId=(id,type,part)=>type==='image' && part===1?id:id+'_part_'+String(part).padStart(3,'0');
+    const plannedClips=[];let planCursor=0;
+    for(let i=0;i<scenes.length;i++) {
+      const scene=scenes[i],match=StudioVisuals.findTextRange(chunk.text,scene.narration,planCursor);
+      if(!match) throw new Error('Cannot align narration for '+scene.id+'.');
+      planCursor=match.end;let shotCursor=match.start;
+      const placed=StudioVisuals.place(scene,visualPlan.scenes[i].shots,alignment,chunk.text,chunkStart,match.start);
+      for(let j=0;j<placed.length;j++) {
+        const shot=placed[j],shotId=scene.id+'_shot_'+String(j+1).padStart(3,'0');
+        const textMatch=StudioVisuals.findTextRange(chunk.text,shot.narration,shotCursor);
+        if(!textMatch) throw new Error('Cannot align narration for '+shotId+'.');
+        shotCursor=textMatch.end;
+        const windows=visualWindows(shot,shotId);
+        windows.forEach((window,k)=>plannedClips.push({
+          id:visualId(shotId,shot.type,k+1),type:shot.type,scene_id:scene.id,shot_id:shotId,
+          sequence_id:scene.sequence_id || scene.id,...window,fps:30,
+          start_frame:Math.round(window.start*30),end_frame:Math.round(window.end*30),
+          narration:StudioVisuals.narrationSlice(shot.narration,(window.start-shot.start)/shot.duration,
+            (window.end-shot.start)/shot.duration,{alignment,chunkText:chunk.text,offset:textMatch.start,
+              start:window.start-chunkStart,end:window.end-chunkStart}),
+          continuity:shot.continuity || scene.continuity || null,prompt:shot.prompt
+        }));
+      }
+    }
+    const saveClipPlan=()=>Companion.write(clipPlanFile,JSON.stringify({chunk_id:chunk.id,fps:30,
+      planned_clips:plannedClips,clips:clipPlan},null,2),'application/json');
+    if(plannedClips.length) await saveClipPlan();
     let textCursor=0;
     for(let i=0;i<scenes.length;i++) {
       const scene=scenes[i];
@@ -624,23 +738,64 @@ async function generateVisuals(plan,tl) {
       if(!match) throw new Error('Cannot align narration for '+scene.id+'.');
       textCursor=match.end;
       const shots=StudioVisuals.place(scene,visualPlan.scenes[i].shots,alignment,chunk.text,chunkStart,match.start);
+      let shotTextCursor=match.start;
       for(let j=0;j<shots.length;j++) {
         const shot=shots[j], id=scene.id+'_shot_'+String(j+1).padStart(3,'0');
+        const shotMatch=StudioVisuals.findTextRange(chunk.text,shot.narration,shotTextCursor);
+        if(!shotMatch) throw new Error('Cannot align narration for '+id+'.');
+        shotTextCursor=shotMatch.end;
         const record={...shot,id,sceneId:scene.id,chunkId:chunk.id,assets:[]};
         shotsTimeline.push(record);
         let covered=0,part=0;
         while(shot.duration-covered>0.001) {
           await boundary();
-          if(++part>1000) throw new Error('Excessive video parts for '+id);
-          const assetId=shot.type==='video'?id+'_part_'+String(part).padStart(3,'0'):id;
+          if(++part>1000) throw new Error('Excessive visual parts for '+id);
+          const assetId=visualId(id,shot.type,part);
+          const window=visualWindows(shot,id,shot.start+covered)[0];
+          const continuity=shot.continuity || scene.continuity || {
+            camera:scene.camera,character_state:scene.characters,environment:scene.environment,
+            action_start:scene.visual_description,action_end:scene.visual_description,transition:scene.transition
+          };
+          const sliceNarration=(end)=>StudioVisuals.narrationSlice(shot.narration,covered/shot.duration,
+            (end-shot.start)/shot.duration,{alignment,chunkText:chunk.text,offset:shotMatch.start,
+              start:shot.start+covered-chunkStart,end:end-chunkStart});
           const prompt=[shot.prompt,'Visual style: '+(plan.style || 'consistent with adjacent scenes'),
             'Character references: '+JSON.stringify(plan.characters || []),
-            part>1?'Continue the same action from '+covered.toFixed(2)+' seconds.':'Narration context: '+shot.narration].join('\n');
-          const asset=await ensureVisual(assetId,shot.type,prompt,++number);
-          const duration=shot.type==='image'?shot.duration:Math.min(shot.duration-covered,asset.duration);
+            'Use the narration context below to choose the visible moment. Include only characters and actions relevant to that moment. Treat the shot description as context for the connected sequence.',
+            ...[
+              shot.type==='image'
+                ? 'Create one still image capturing the exact narrated moment in this '+window.duration.toFixed(3)+' second window. Show a specific pose and composition.'
+                : 'Create '+window.duration.toFixed(3)+' seconds of continuous action. '+(part>1?'Continue from '+covered.toFixed(3)+' seconds.':''),
+              'Continuity: '+JSON.stringify(continuity),
+              ...(previousVisual?['Previous visual ending and context: '+JSON.stringify(previousVisual)]:[])
+            ],
+            'Narration context: '+sliceNarration(window.end)].join('\n');
+          let clip;
+          if(window) {
+            clip={id:assetId,type:shot.type,scene_id:scene.id,shot_id:id,sequence_id:scene.sequence_id || scene.id,
+              start:window.start,end:window.end,duration:window.duration,
+              start_frame:Math.round(window.start*30),end_frame:Math.round(window.end*30),fps:30,
+              narration:StudioVisuals.narrationSlice(shot.narration,covered/shot.duration,(covered+window.duration)/shot.duration),
+              continuity,previous_clip:previousVisual?.id || null,prompt,status:'pending'};
+            clip.narration=sliceNarration(window.end);
+            const existing=clipPlan.findIndex(c=>c.id===assetId);
+            if(existing<0) clipPlan.push(clip);else clipPlan[existing]=clip;
+            await saveClipPlan();
+          }
+          const asset=await ensureVisual(assetId,shot.type,prompt,++number,
+            shot.type==='image' && !legacyImage(id)?window.duration:undefined);
+          const duration=shot.type==='image'?window.duration:Math.min(window.duration,asset.duration);
           if(!Number.isFinite(duration) || duration<=0) throw new Error('Invalid visual duration for '+id);
-          segments.push({file:asset.file,type:shot.type,duration,scene:scene.id,shot:id});covered+=duration;
+          if(clip) {
+            clip.end=clip.start+duration;clip.duration=duration;clip.end_frame=Math.round(clip.end*30);
+            clip.narration=sliceNarration(clip.end);
+            clip.file=asset.file;clip.status='done';
+            await saveClipPlan();
+          }
+          segments.push({file:asset.file,type:shot.type,duration,scene:scene.id,shot:id,
+            sequence:scene.sequence_id || scene.id});covered+=duration;
           record.assets.push({file:asset.file,type:shot.type,duration});
+          previousVisual={id:assetId,sequence_id:scene.sequence_id || scene.id,continuity,prompt:shot.prompt};
         }
         appendVisualReview(record);
       }
@@ -686,8 +841,9 @@ async function assemble(tl,segments) {
 }
 async function runProject() {
   if(busy) return;
+  clearFinalPreview();
   busy=true;control='run';currentState=null;leaseLost=false;
-  let leaseId=null,heartbeat=null,closeLeaseChannel=null;
+  let leaseId=null,heartbeat=null,closeLeaseChannel=null,handoffCheckpoint=false,checkpointSaved=false,released=false;
   try {
     health=await Companion.json('/v1/health');
     if(!health.ffmpeg) throw new Error('Install ffmpeg and ffprobe, then restart the companion.');
@@ -704,6 +860,10 @@ async function runProject() {
       renewing=true;
       try {
         const result=await Companion.post('/v1/access/renew',{id:leaseId});
+        if(result.stopRequested && control!=='stop') {
+          control='stop';studioLog('Another profile requested this project. Stopping and saving the checkpoint.');
+          await interruptCurrentWait();
+        }
         if(result.pauseRequested && control==='run') {
           control='pause';studioLog('Another authorized session requested a pause.');
         }
@@ -712,7 +872,9 @@ async function runProject() {
     },15000);
     await ensureProjectPrompts();
     if(health.elevenLabsApi && !currentState.settings.voiceId) throw new Error('Set an ElevenLabs voice ID.');
-    currentState.status='running';await checkpoint('Resuming workflow.');
+    const wasHandoff=Boolean(currentState.handoff);
+    delete currentState.handoff;
+    currentState.status='running';await checkpoint(wasHandoff?'Resuming after profile handoff.':'Resuming workflow.');
     // Connection retries occur before any generation request.
     let connected=false;
     for(let i=0;i<=currentState.settings.retryChecks;i++) {
@@ -754,31 +916,77 @@ async function runProject() {
     await Companion.write(pathFor('assets/assembly.json'),JSON.stringify({audio:tl.audio,segments},null,2),'application/json');
     await assemble(tl,segments);
     currentState.status='complete';
-    await checkpoint('Production complete.');
+    await checkpoint('Production complete.');checkpointSaved=true;
     await Companion.write(pathFor('assets/character-profile.json'),JSON.stringify({title:currentState.title,
       characters:plan.characters || [],style:plan.style || ''},null,2),'application/json');
     $('mediaStatus').textContent='Complete · projects/'+currentState.id+'/output/final.mp4';
+    offerFinalPreview(currentState.id);
   } catch(e) {
     studioLog('Workflow stopped: '+e.message);
     $('mediaStatus').textContent=e.message;
     if(currentState && leaseId) {
-      currentState.status=control==='pause'?'paused':control==='stop'?'stopped':'needs-attention';
-      try {await checkpoint(e.message);} catch {}
+      currentState.status=control==='pause' || control==='handoff'?'paused':control==='stop'?'stopped':'needs-attention';
+      if(control==='handoff') currentState.handoff={checkpointedAt:new Date().toISOString()};
+      try {await checkpoint(e.message);checkpointSaved=true;handoffCheckpoint=control==='handoff';} catch {}
     }
   } finally {
+    if(control==='handoff' && currentState?.status==='complete' && !handoffCheckpoint && leaseId) {
+      currentState.handoff={checkpointedAt:new Date().toISOString()};
+      try {await checkpoint('Completed project handed off.');handoffCheckpoint=true;} catch {}
+    }
     if(heartbeat) clearInterval(heartbeat);
     closeLeaseChannel?.();
     if(leaseId) {
-      await Companion.post('/v1/access/release',{id:leaseId}).catch(e=>studioLog('Drive sync or lease release needs attention. '+e.message));
+      try {await Companion.post('/v1/access/release',{id:leaseId});released=true;}
+      catch(e) {studioLog('Drive sync or lease release needs attention. '+e.message);}
       await Companion.setLease(leaseId,null).catch(()=>{});
+    }
+    if(control==='handoff') {
+      const message=handoffCheckpoint && released ?
+        'Handoff ready. Open this project in the other Chrome profile and click Run / resume project.' :
+        'Handoff needs attention. Check the project lock and Drive sync status before switching profiles.';
+      $('mediaStatus').textContent=message;studioLog(message);
+    }
+    if(control==='stop') {
+      const message=checkpointSaved && released ?
+        'Stopped. Checkpoint saved and project unlocked. Resume from any paired profile.' :
+        'Stop needs attention. Check the project lock and saved progress before resuming.';
+      $('mediaStatus').textContent=message;studioLog(message);
     }
     busy=false;globalThis.flowCompletion=null;await refreshProjects().catch(()=>{});
   }
 }
 $('btnRunAll').onclick=runProject;
-$('btnPause').onclick=()=>{if(busy){control='pause';studioLog('Pausing after the current operation.');}};
-$('btnStop').onclick=()=>{
-  if(busy) {control='stop';studioLog('Stopping after the current operation.');}
+$('btnPause').onclick=()=>{if(busy && control!=='handoff'){control='pause';studioLog('Pausing after the current operation.');}};
+$('btnStop').onclick=async()=>{
+  if(busy) {
+    control='stop';$('mediaStatus').textContent='Stopping and saving checkpoint…';
+    studioLog('Stop requested. Interrupting the current browser wait.');
+    await interruptCurrentWait();
+  }
+};
+$('btnTakeover').onclick=async()=>{
+  const button=$('btnTakeover');
+  try {
+    if(busy) throw new Error('Stop this session first.');
+    const id=value('projectSelect');if(!id) throw new Error('Select and unlock the project first.');
+    button.disabled=true;
+    $('mediaStatus').textContent='Requesting the other local session to stop…';
+    let ready=false;const deadline=Date.now()+90000;
+    while(Date.now()<deadline) {
+      const result=await Companion.post('/v1/access/takeover',{id});
+      if(result.ready) {ready=true;break;}
+      await delay(2000);
+    }
+    if(!ready) {
+      if(!confirm('The other session has not released its lock. Force release only if its profile is closed or unresponsive. Its latest unsaved work may need recovery. Continue?')) return;
+      const result=await Companion.post('/v1/access/takeover',{id,force:true,confirm:id});
+      if(!result.ready) throw new Error('The project is syncing. Try again when sync finishes.');
+    }
+    $('mediaStatus').textContent='Project lock released. Resuming in this profile.';
+    await runProject();
+  } catch(e) {$('mediaStatus').textContent=e.message;studioLog(e.message);}
+  finally {button.disabled=false;}
 };
 $('btnRecoverVersion').onclick=async()=>{
   if(busy) return studioLog('Pause the workflow first.');
@@ -945,6 +1153,7 @@ chrome.storage.local.get(['companionToken','lastCompanionProject']).then(async s
 });
 $('projectSelect').onchange=async()=>{
   try {
+    clearFinalPreview();
     clearVisualReview();
     $('projectPassword').value='';hidePasswords();
     const id=value('projectSelect');if(!id){showProjectActions('new');$('accessStatus').textContent='Enter a title, story description and a new password, then click Create project.';await loadPrompts();return;}
@@ -958,9 +1167,11 @@ $('projectSelect').onchange=async()=>{
     const s=JSON.parse(await Companion.text(projectRoot(id)+'project-state.json'));
     $('studioTitle').value=s.title;$('studioIdea').value=s.topic;applyPrefs(s.settings);
     $('mediaStatus').textContent=s.status+' · '+id;
+    if(await Companion.exists(projectRoot(id)+'output/final.mp4')) offerFinalPreview(id);
     for(const [field,name] of [['storyPrompt','story-generation.md'],['scenePrompt','scene-generation.md'],['visualPrompt','visual-generation.md']]) {
       const file=projectRoot(id)+'prompts/'+name;
-      $(field).value=await Companion.text(await Companion.exists(file)?file:'prompts/'+name);
+      const text=await Companion.text(await Companion.exists(file)?file:'prompts/'+name);
+      $(field).value=field==='storyPrompt'?text:withImageInstructions(withVideoInstructions(text));
     }
     const timeline=projectRoot(id)+'assets/visual-timeline.json';
     if(await Companion.exists(timeline)) {

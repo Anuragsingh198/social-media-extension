@@ -38,3 +38,45 @@ test('interpolates missing alignment without gaps',()=>{
   assert.equal(b[0],0);assert.equal(b.at(-1),12);
   assert.ok(b.every((t,i)=>!i || t>b[i-1]));
 });
+test('splits 35 seconds into connected ten-second windows and a five-second tail',()=>{
+  const clips=visuals.clipWindows(12,47);
+  assert.deepEqual(clips.map(c=>c.duration),[10,10,10,5]);
+  assert.deepEqual(clips.map(c=>c.start),[12,22,32,42]);
+  assert.equal(clips.at(-1).end,47);
+  assert.ok(visuals.clipWindows(0,25,60).every(c=>c.duration<=10));
+});
+test('partitions clip narration without repeating words',()=>{
+  const text='One two three four five six seven';
+  const parts=[[0,10],[10,20],[20,30],[30,35]].map(([a,b])=>visuals.narrationSlice(text,a/35,b/35));
+  assert.equal(parts.join(' '),text);
+});
+test('new video plans require continuity details while legacy plans remain readable',()=>{
+  const chunk={id:'c',scenes:[{id:'s',narration:'Hello.'}]};
+  const shot={narration:'Hello.',type:'video',prompt:'A person opens a door'};
+  const plan={chunkId:'c',scenes:[{id:'s',shots:[shot]}]};
+  assert.doesNotThrow(()=>visuals.validate(plan,chunk,'video'));
+  assert.throws(()=>visuals.validate(plan,chunk,'video',null,10,true),/continuity/);
+  shot.continuity=Object.fromEntries(['camera','character_state','environment','action_start','action_end','transition'].map(k=>[k,'detail']));
+  assert.doesNotThrow(()=>visuals.validate(plan,chunk,'video',null,10,true));
+});
+test('image windows follow the pacing target and videos retain the ten-second limit',()=>{
+  assert.deepEqual(visuals.visualWindows(12,35,'image',6).map(w=>w.duration),[6,6,6,5]);
+  assert.deepEqual(visuals.visualWindows(12,35,'video',6).map(w=>w.duration),[10,10,3]);
+  assert.deepEqual(visuals.visualWindows(12,35,'image',20).map(w=>w.duration),[10,10,3]);
+  assert.deepEqual(visuals.visualWindows(12,35,'image',6,true).map(w=>w.duration),[23]);
+  assert.throws(()=>visuals.visualWindows(0,5,'unknown'),/visual type/);
+});
+test('new image and mixed plans require continuity and enough shots',()=>{
+  const chunk={id:'c',scenes:[{id:'s',narration:'First. Second.'}]};
+  const shots=[{narration:'First.',type:'image',prompt:'A door'},
+    {narration:'Second.',type:'video',prompt:'A person enters'}];
+  const plan={chunkId:'c',scenes:[{id:'s',shots}]};
+  const scenes=[{duration:12}];
+  assert.throws(()=>visuals.validate(plan,chunk,'mixed',scenes,6,true),/continuity/);
+  const continuity=Object.fromEntries(['camera','character_state','environment','action_start','action_end','transition'].map(k=>[k,'detail']));
+  shots.forEach(s=>s.continuity=continuity);
+  assert.doesNotThrow(()=>visuals.validate(plan,chunk,'mixed',scenes,6,true));
+  shots[1].type='image';
+  assert.doesNotThrow(()=>visuals.validate(plan,chunk,'image',scenes,6,true));
+  assert.throws(()=>visuals.validate(plan,chunk,'image',[{duration:20}],6,true),/Split long|distinct visual/);
+});

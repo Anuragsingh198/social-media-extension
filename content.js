@@ -1,5 +1,6 @@
 (() => {
-  if (window.__flowBulk) return;
+  if (window.__flowBulkVersion===2) return;
+  window.__flowBulkVersion=2;
   window.__flowBulk = true;
 
   let running = false;
@@ -85,6 +86,7 @@
     await sleep(420);
     cur.style.transform = 'translate(-50%,-50%) scale(0.75)';
     await sleep(90);
+    if(stopRequested) throw new Error('Stopped before clicking.');
     if (typeof el.focus === 'function') el.focus({preventScroll:true});
     const current=el.getBoundingClientRect(), clickX=current.left+current.width/2, clickY=current.top+current.height/2;
     const hit=document.elementFromPoint(clickX,clickY);
@@ -366,6 +368,7 @@
           const box = (prompt && document.querySelector(prompt.selector)) || autoFindPrompt();
           if (!box) throw new Error('Prompt box not found on this page.');
           await moveAndClick(box);
+          if(stopRequested) break;
           typeInto(box, item.prompt);
           await sleep(800);
           if (!promptMatches(box,item.prompt)) {
@@ -387,6 +390,7 @@
           }
 
           // Mark everything currently on page as seen before clicking Generate
+          if(stopRequested) break;
           if(unusualActivityWarning()) throw activityWarningError();
           allMedia().forEach((m) => seen.add(m.url));
           submitted=true;
@@ -430,7 +434,7 @@
 
       report(
         stopRequested ? `Stopped. ${done.length} saved.` : `Finished! ${done.length} saved.`,
-        { finished: true, success: !stopRequested }
+        { finished: true, success: !stopRequested, submitted }
       );
     } catch (e) {
       report(`Stopped: ${e.message} (${done.length} saved)`, { finished: true, success:false, submitted, error:e.message });
@@ -455,7 +459,7 @@
       activeRunId=msg.runId || null;
       run(msg.scenes, msg.opts);
     }
-    if (msg.type === 'stop') { stopRequested = true; report('Stopping...'); }
+    if (msg.type === 'stop' && (!msg.runId || msg.runId===activeRunId)) { stopRequested = true; report('Stopping...'); }
     sendResponse({ ok: true });
   });
 })();

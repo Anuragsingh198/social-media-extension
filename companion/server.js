@@ -5,9 +5,17 @@ const {createAccess}=require('./project-access');
 const {createDrive}=require('./drive-store');
 const root=path.resolve(process.env.FLOW_STUDIO_HOME || path.join(__dirname,'..','youtube-automation'));
 const port=Number(process.env.FLOW_STUDIO_PORT || 8765);
-const COMPANION_PROTOCOL='2';
+const COMPANION_PROTOCOL='4';
 const defaults=path.join(__dirname,'defaults');
 const jobs=new Map(), jobTasks=new Map();
+const projectWrites=new Map();
+async function writeProject(id,lease,file,data) {
+  access.checkWrite(id,lease);
+  const task=atomic(file,data);
+  if(!projectWrites.has(id)) projectWrites.set(id,new Set());
+  const pending=projectWrites.get(id);pending.add(task);
+  try {await task;} finally {pending.delete(task);if(!pending.size) projectWrites.delete(id);}
+}
 const access=createAccess(root);
 const drive=createDrive(root,access), remoteLeases=new Map(), autoKeys=new Map(), dirty=new Set(), syncErrors=new Map();
 let autoRunning=false;
@@ -129,14 +137,17 @@ async function renderProject(id,spec,job) {
     const duration=Math.min(seg.duration,audioDuration-total);
     if(duration<=0.001) break;
     if(!still && info.duration+0.15<duration) throw new Error('Video coverage is too short: '+seg.file);
+    const frames=Math.round((total+duration)*30)-Math.round(total*30);
+    if(frames<=0) {total+=duration;continue;}
     const dest=path.join(work,'video_'+String(i).padStart(6,'0')+'.mp4');
-    const fade=Math.min(0.18,duration/4);
+    const frameDuration=frames/30,fade=Math.min(0.18,frameDuration/4);
     let filters='scale='+w+':'+h+':force_original_aspect_ratio=increase,crop='+w+':'+h+',setsar=1,fps=30';
-    if(i===0 || spec.segments[i-1].scene!==seg.scene) filters+=',fade=t=in:st=0:d='+fade;
-    if(i===spec.segments.length-1 || spec.segments[i+1].scene!==seg.scene)
-      filters+=',fade=t=out:st='+Math.max(0,duration-fade)+':d='+fade;
+    const sequence=s=>s.sequence || s.scene;
+    if(i===0 || sequence(spec.segments[i-1])!==sequence(seg)) filters+=',fade=t=in:st=0:d='+fade;
+    if(i===spec.segments.length-1 || sequence(spec.segments[i+1])!==sequence(seg))
+      filters+=',fade=t=out:st='+Math.max(0,frameDuration-fade)+':d='+fade;
     filters+=',tpad=stop_mode=clone:stop_duration=0.2';
-    await ff([...(still?['-loop','1']:[]),'-i',input,'-t',String(duration),'-an','-vf',filters,'-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p',dest]);
+    await ff([...(still?['-loop','1']:[]),'-i',input,'-frames:v',String(frames),'-an','-vf',filters,'-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p',dest]);
     clips.push(dest);total+=duration;job.progress=Math.round(10+65*(i+1)/spec.segments.length);
   }
   if(total+0.2<audioDuration) throw new Error('Video coverage does not span the narration.');
@@ -320,7 +331,7 @@ async function init() {
           access.renew(id,lease);
           const active=access.active(id),slot=remoteLeases.get(id),link=slot?await drive.linked(id):null;
           const pauseRequested=Boolean(active?.pauseRequested || (slot && link && await drive.pauseRequested(link.folder,slot)));
-          return json(res,200,{ok:true,pauseRequested});
+          return json(res,200,{ok:true,pauseRequested,stopRequested:Boolean(active?.stopRequested)});
         }
         if(url.pathname==='/v1/access/keepalive') {
           access.renew(id,lease);return json(res,200,{ok:true});
@@ -345,6 +356,27 @@ async function init() {
           if(active) return json(res,200,{active:true,owner:active.owner,expires:active.expires,remote:false});
           const link=await drive.linked(id),lock=link?await drive.lockStatus(link.folder):null;
           return json(res,200,{active:Boolean(lock),owner:lock?.owner || null,remote:Boolean(lock),since:lock?.at || null});
+        }
+        if(url.pathname==='/v1/access/takeover') {
+          const active=access.active(id);
+          if(active && !data.force) {
+            active.stopRequested=true;return json(res,200,{ready:false,waiting:true,owner:active.owner});
+          }
+          if(data.force && data.confirm!==id) throw new Error('Confirm the project ID before force releasing.');
+          if(access.reservations.has(id)) return json(res,200,{ready:false,waiting:true});
+          access.reservations.add(id);
+          try {
+            // Revoke the old token before any further writes can occur.
+            if(active) access.release(id,active.token);
+            await Promise.allSettled([...(projectWrites.get(id) || [])]);
+            await Promise.all([...jobs.values()].filter(j=>j.project===id && j.status==='running').map(j=>jobTasks.get(j.id)));
+            const slot=remoteLeases.get(id);
+            if(slot) {
+              await drive.sync(id,key,true);await drive.release(slot);remoteLeases.delete(id);
+              dirty.delete(id);syncErrors.delete(id);
+            }
+            return json(res,200,{ready:true});
+          } finally {access.reservations.delete(id);}
         }
         if(url.pathname==='/v1/access/pause') {
           const active=access.active(id);
@@ -376,13 +408,18 @@ async function init() {
         const project=/^projects\/([^/]+)\//.exec(relative);
         if(project) await projectAccess(project[1],req.method==='PUT');
         if(req.method==='PUT') {
-          const data=await body(req);await atomic(file,data);
+          const data=await body(req);
+          if(project) await writeProject(project[1],lease,file,data);else await atomic(file,data);
           return json(res,200,{size:data.length,sha256:crypto.createHash('sha256').update(data).digest('hex')});
         }
         if(req.method==='GET' || req.method==='HEAD') {
-          const data=await fs.readFile(file);
-          res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':data.length,'Cache-Control':'no-store'});
-          return res.end(req.method==='HEAD'?undefined:data);
+          const stat=await fs.stat(file);
+          if(!stat.isFile()) throw Object.assign(new Error('File not found.'),{code:'ENOENT'});
+          res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':stat.size,'Cache-Control':'no-store'});
+          if(req.method==='HEAD') return res.end();
+          const stream=require('node:fs').createReadStream(file);
+          stream.on('error',()=>res.destroy());res.on('close',()=>stream.destroy());
+          return stream.pipe(res);
         }
       }
       if(url.pathname==='/v1/import-download' && req.method==='POST') {
@@ -401,7 +438,7 @@ async function init() {
         if(!stat.isFile() || !stat.size || stat.size>256*1024*1024) throw new Error('Invalid audio download size.');
         const file='audio/'+base+ext;
         const target=safeFile('projects/'+project+'/'+file);
-        await atomic(target,await fs.readFile(real));
+        await writeProject(project,lease,target,await fs.readFile(real));
         const info=await probe(target);
         if(!info.streams.includes('audio')) throw new Error('Downloaded file has no audio stream.');
         return json(res,200,{file,...info});
@@ -415,9 +452,10 @@ async function init() {
         const output=file.replace(/\.(mp3|wav|m4a|ogg|webm)$/i,'.wav');
         const target=safeFile('projects/'+project+'/'+output);
         if(input!==target) {
-          const tmp=target+'.tmp.wav';
+          const tmp=target+'.'+crypto.randomBytes(8).toString('hex')+'.tmp.wav';
           await run('ffmpeg',['-hide_banner','-loglevel','error','-nostdin','-y','-i',input,'-vn','-ar','48000','-ac','2','-c:a','pcm_s16le',tmp],root);
-          await fs.rename(tmp,target);
+          try {await writeProject(project,lease,target,await fs.readFile(tmp));}
+          finally {await fs.rm(tmp,{force:true});}
         }
         return json(res,200,{file:output,...await probe(target)});
       }
@@ -441,7 +479,7 @@ async function init() {
         if(result.stop_reason==='max_tokens') throw new Error('Claude output was truncated. Increase max tokens or shorten the story.');
         const text=(result.content || []).filter(c=>c.type==='text').map(c=>c.text).join('\n');
         if(data.project && validId(data.project) && ['story','scenes','visuals'].includes(data.task))
-          await atomic(safeFile('projects/'+data.project+'/assets/'+data.task+'-response.txt'),text);
+          await writeProject(data.project,lease,safeFile('projects/'+data.project+'/assets/'+data.task+'-response.txt'),text);
         return json(res,200,{text});
       }
       if(url.pathname==='/v1/tts' && req.method==='POST') {
@@ -457,8 +495,8 @@ async function init() {
         if(!response.ok) return json(res,response.status,{error:'ElevenLabs request failed ('+response.status+').',retryAfter:response.headers.get('retry-after')});
         const result=await response.json();
         if(data.project && validId(data.project) && validId(data.chunkId) && result.audio_base64) {
-          await atomic(safeFile('projects/'+data.project+'/audio/'+data.chunkId+'.mp3'),Buffer.from(result.audio_base64,'base64'));
-          if(result.alignment) await atomic(safeFile('projects/'+data.project+'/subtitles/'+data.chunkId+'-alignment.json'),JSON.stringify(result.alignment));
+          await writeProject(data.project,lease,safeFile('projects/'+data.project+'/audio/'+data.chunkId+'.mp3'),Buffer.from(result.audio_base64,'base64'));
+          if(result.alignment) await writeProject(data.project,lease,safeFile('projects/'+data.project+'/subtitles/'+data.chunkId+'-alignment.json'),JSON.stringify(result.alignment));
         }
         return json(res,200,result);
       }

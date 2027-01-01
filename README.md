@@ -22,19 +22,35 @@ Keep API keys in the companion's environment. They are never stored in the exten
 ## Run a project
 
 1. Enter a title and story description. Set the aspect ratio, voice, and expected Flow clip length.
-2. Choose **Images** (the default), **Video**, or **Mixed**. Set the target seconds per visual as a pacing guide. Edit the three prompts under **Editable master prompts** if desired, keeping their placeholders.
+2. Choose **Images**, **Video** (the default for new projects), or **Mixed**. Set the target seconds per visual as a pacing guide. Edit the three prompts under **Editable master prompts** if desired, keeping their placeholders.
 3. Click **Run / resume project**. Keep the side panel open while it orchestrates the work.
 4. Claude creates the complete story, saved and read back as `story.md`. A separate prompt creates a dynamic breakdown, saved and read back as `scenes.md`.
 5. Narration chunks are generated sequentially. The companion normalizes each to WAV and measures its duration. Scene boundaries use ElevenLabs alignment when available and proportional estimates otherwise.
 6. Claude plans visual shots for each measured audio chunk. Long scenes can contain multiple shots. Flow generates them sequentially and the **Visual timeline** displays their order and timing. Image shots remain on screen for their assigned duration. Video shots use additional clips when needed. The companion assembles the video with narration, optional subtitles, fades, and any supplied music or sound effect. Subtitles are burned in when the FFmpeg subtitles filter is available, and otherwise included as a selectable MP4 track.
 
-Review `output/final.mp4`. Browser UI changes, authentication, CAPTCHAs and platform limits may require intervention. The extension does not bypass them. Browser-mode voice checking uses the visible voice label. API mode provides more reliable voice settings and alignment.
+After production completes, use **Watch video** under **Finished video** in Story Studio to play or seek through `output/final.mp4`. Select an existing unlocked project to access its finished video. **Save video** downloads the loaded preview. The video loads on demand and may take time for large files.
+
+Browser UI changes, authentication, CAPTCHAs and platform limits may require intervention. The extension does not bypass them. Browser-mode voice checking uses the visible voice label. API mode provides more reliable voice settings and alignment.
+
+### Narration-aligned images and animation
+
+Select **Video** for animation. New projects default to Video and a 10-second visual target. The scene and visual prompts request connected action, camera, character, environment and lighting details. Video clips cover at most 10 seconds each. A 35-second shot can therefore be planned as 10 + 10 + 10 + 5 seconds.
+
+Select **Images** to generate stills. Each new still is held for its assigned narration window, up to the selected target (maximum 10 seconds). Prompts describe the specific visible moment, pose, setting and composition. Select **Mixed** to let Claude choose images or video for each shot. Both modes use the same narration timeline and continuity details. Previously completed images are reused when resuming older projects.
+
+The extension saves per-chunk `assets/clip-plan_<chunk>.json` files with projected and completed visuals, media types, narration, timestamps, 30 fps frame boundaries, prompts and continuity details. Actual Flow video output may be shorter than requested. In that case the extension adds a continuation clip to cover the remaining audio. Timing uses ElevenLabs character timestamps when available and estimates otherwise. Connected sequences avoid fades between their visuals.
+
+Existing completed assets and saved plans remain in use. Text instructions guide visual consistency. Flow can still change character appearance between independently generated clips.
 
 ## Persistence and recovery
 
 The companion directory contains `prompts/`, `memory/`, `config/` and `projects/<id>/`. Each project contains its Markdown files, `project-state.json`, `audio/`, `images/`, `videos/`, `subtitles/`, `assets/`, `logs/` and `output/` as stages complete. Visual plans and `assets/visual-timeline.json` are saved for resuming. Visual settings are locked once planning starts.
 
 Select a saved project and click **Run / resume project** to continue. Completed files are checked and reused. **Pause** and **Stop** take effect at the next operation boundary. An FFmpeg job may continue on the companion while the panel is paused.
+
+**Stop** interrupts the current browser wait, saves the checkpoint and releases the project lock. Keep the panel open until it reports that stopping is complete. A generation already submitted to a website may continue there. Interrupted audio or visuals are retained for recovery before retrying. An official API request or render already in progress may finish before the companion can safely release the lock.
+
+To switch Chrome profiles, connect to the same companion and unlock the saved project. Click **Switch to this profile and resume**. It requests a stop from the previous local session and waits for the checkpoint and lock release. If the previous session is unresponsive, the panel offers a confirmed force release. Use that only after closing the previous session. Unsaved or submitted generations may need recovery. Drive-linked projects must finish syncing before the switch can proceed.
 
 If a request was interrupted after submission and no output can be recovered, the workflow stops for review. Check the website for a completed generation before using **Reset item for retry** with its ID from `project-state.json`. Retrying can consume credits. Use `story`, `scenes`, `render`, a chunk ID, or a video-part ID. Completed stories and scene plans require a new project to change.
 

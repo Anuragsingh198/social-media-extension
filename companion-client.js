@@ -26,7 +26,7 @@ globalThis.Companion = (() => {
     const response=await fetch(base+route,{...fetchOptions,headers:{...options.headers,'X-Flow-Token':companionToken,
       ...(projectAccessSessions[project]?{'X-Project-Session':projectAccessSessions[project]}:{}),
       ...(projectLease?{'X-Project-Lease':projectLease}:{})}});
-    if(response.headers.get('X-Flow-Studio-Protocol')!=='2')
+    if(response.headers.get('X-Flow-Studio-Protocol')!=='4')
       throw new Error('The running companion is outdated. Stop it with Ctrl+C, start node companion/server.js again, then reconnect.');
     if(!response.ok) {
       let detail={};try {detail=await response.json();} catch {}
