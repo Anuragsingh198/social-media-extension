@@ -1,6 +1,6 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const source=fs.readFileSync(require.resolve('../content.js'),'utf8');
-const fn=source.slice(source.indexOf('  async function selectMediaMode('),source.indexOf('  // ---------- main loop'));
+const fn=source.slice(source.indexOf('  async function selectMediaMode('),source.indexOf('  // ---------- Generate one Story Studio visual'));
 function element(tag,text,attrs={},parent=null) {
   return {tag,innerText:text,textContent:text,isConnected:true,labels:[],control:null,checked:false,
     getAttribute:k=>attrs[k] || null,

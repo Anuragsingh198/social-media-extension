@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Flow Bulk Generator",
+  "name": "Story Studio",
   "version": "4.0.0",
   "description": "Local, resumable Claude, ElevenLabs and Google Flow video production studio.",
   "permissions": [
@@ -26,7 +26,7 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "Open Flow Bulk Generator"
+    "default_title": "Open Story Studio"
   },
   "side_panel": {
     "default_path": "panel.html"

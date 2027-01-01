@@ -1,4 +1,4 @@
-importScripts('media-store.js','companion-client.js','download-matching.js');
+importScripts('visual-recovery-store.js','companion-client.js','download-matching.js');
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
 // The side panel can be throttled while a generation tab is active.
 // Alarms wake the service worker independently of the panel's timers.
@@ -137,47 +137,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(msg.projectId || '') ||
           !/^(images|videos)\/[a-zA-Z0-9_-]+$/.test(msg.outputPath || '')) throw new Error('Invalid recovery target.');
         const project='recovery:'+msg.projectId;
-        const assets=await FlowMediaStore.list(project);
+        const assets=await VisualRecoveryStore.list(project);
         const asset=assets.find(a=>a.index===msg.outputPath && a.kind===msg.kind);
         if(!asset) return sendResponse({ok:true,recovered:false});
         await Companion.put(asset.localPath,asset.blob);
-        await FlowMediaStore.remove(project,asset.kind,asset.index);
+        await VisualRecoveryStore.remove(project,asset.kind,asset.index);
         sendResponse({ok:true,recovered:true,localPath:asset.localPath});
       } catch(e) {sendResponse({ok:false,error:e.message});}
     })();
     return true;
   }
-  if (msg.type === 'storeAsset') {
-    (async () => {
+  if(msg.type==='storeAsset' && sender.tab) {
+    (async()=>{
       try {
-        const blob = await (await fetch(msg.url)).blob();
-        let localPath;
-        if(msg.outputPath) {
-          const {activeCompanionProject}=await chrome.storage.local.get('activeCompanionProject');
-          const id=msg.projectId || (activeCompanionProject?.title===msg.project ? activeCompanionProject.id : null);
-          if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(id || '')) throw new Error('No active local project.');
-          const ext=msg.kind==='audio' ? (blob.type.includes('wav')?'wav':'mp3') : msg.kind==='image' ?
-            (blob.type.includes('jpeg')?'jpg':blob.type.includes('webp')?'webp':'png') :
-            (blob.type.includes('webm')?'webm':blob.type.includes('quicktime')?'mov':'mp4');
-          localPath='projects/'+id+'/'+msg.outputPath+'.'+ext;
-          // Keep the generated output locally if the companion rejects or cannot complete the upload.
-          await FlowMediaStore.put({project:'recovery:'+id,kind:msg.kind,index:msg.outputPath,localPath,blob}).catch(()=>{});
-          await Companion.put(localPath,blob);
-          await FlowMediaStore.remove('recovery:'+id,msg.kind,msg.outputPath).catch(()=>{});
-        }
-        await FlowMediaStore.put({ project: msg.project, kind: msg.kind, index: msg.index, text: msg.text, sceneNumber: msg.sceneNumber, localPath, blob });
-        sendResponse({ ok: true, localPath });
-      } catch (e) { sendResponse({ ok: false, error: e.message }); }
+        const host=new URL(sender.tab.url || '').hostname;
+        const flow=host==='labs.google' || host==='flow.google' || host==='flow.google.com';
+        if(!flow || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(msg.projectId || '') ||
+          !/^(images|videos)\/[a-zA-Z0-9_-]+$/.test(msg.outputPath || '') ||
+          !['image','video'].includes(msg.kind) ||
+          !msg.outputPath.startsWith(msg.kind==='image'?'images/':'videos/') ||
+          typeof msg.url!=='string' || !msg.url.startsWith('data:')) throw new Error('Invalid Story Studio visual.');
+        const blob=await (await fetch(msg.url)).blob();
+        const ext=msg.kind==='image'?(blob.type.includes('jpeg')?'jpg':blob.type.includes('webp')?'webp':'png'):
+          (blob.type.includes('webm')?'webm':blob.type.includes('quicktime')?'mov':'mp4');
+        const localPath='projects/'+msg.projectId+'/'+msg.outputPath+'.'+ext;
+        // Preserve the output locally until the companion confirms the upload.
+        await VisualRecoveryStore.put({project:'recovery:'+msg.projectId,kind:msg.kind,index:msg.outputPath,localPath,blob}).catch(()=>{});
+        await Companion.put(localPath,blob);
+        await VisualRecoveryStore.remove('recovery:'+msg.projectId,msg.kind,msg.outputPath).catch(()=>{});
+        sendResponse({ok:true,localPath});
+      } catch(e) {sendResponse({ok:false,error:e.message});}
     })();
-    return true;
-  }
-  if (msg.type === 'download') {
-    chrome.downloads.download(
-      { url: msg.url, filename: msg.filename, conflictAction: 'uniquify', saveAs: false },
-      (id) => sendResponse(chrome.runtime.lastError
-        ? { ok: false, error: chrome.runtime.lastError.message }
-        : { ok: true, id })
-    );
     return true;
   }
   if (msg.type === 'trustedClick' && sender.tab) {

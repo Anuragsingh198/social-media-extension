@@ -1,4 +1,4 @@
-# Flow Studio
+# Story Studio
 
 A Chrome extension and local Node.js companion for a resumable Claude → ElevenLabs → Google Flow video production workflow. Claude determines the number of narration chunks and visual scenes from the story.
 

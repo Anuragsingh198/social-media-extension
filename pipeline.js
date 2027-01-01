@@ -13,7 +13,7 @@ async function browserTask(tabId,message) {
 async function interruptCurrentWait() {
   const task=activeBrowserTask;
   if(task) await chrome.tabs.sendMessage(task.tabId,{type:'studioStop',taskId:task.taskId}).catch(()=>{});
-  if(studioFlowRunId) await send({type:'stop',runId:studioFlowRunId});
+  if(studioFlowRunId) await stopFlowGeneration(studioFlowRunId);
 }
 function startLeaseChannel(id) {
   let port=null,closed=false,retry=null;
@@ -535,7 +535,7 @@ async function timeline(plan) {
   await Companion.write(pathFor('assets/timeline.json'),JSON.stringify({duration:cursor,scenes},null,2),'application/json');
   return {scenes,audio,duration:cursor};
 }
-async function ensureVisual(id,kind,prompt,number,displayDuration) {
+async function ensureVisual(id,kind,prompt,displayDuration) {
   const folder=kind==='image'?'images':'videos';
   let entry=currentState.video[id];
   if(entry?.status==='done') {
@@ -555,7 +555,7 @@ async function ensureVisual(id,kind,prompt,number,displayDuration) {
     throw new Error(id+' may already have been submitted. Check Flow and reset this item to retry.');
   }
   await boundary();
-  await prepareFlowVideo(kind);
+  await prepareFlowVisual(kind);
   const base=assetBase(id);
   entry=currentState.video[id]={status:'inflight',base,kind,
     ...(kind==='image' && Number.isFinite(displayDuration)?{displayDuration}:{})};
@@ -566,11 +566,10 @@ async function ensureVisual(id,kind,prompt,number,displayDuration) {
   globalThis.flowCompletion=resolve;
   try {
     if(control==='stop') {delete currentState.video[id];await checkpoint('Stopped before submitting '+id+'.');await boundary();}
-    const response=await chrome.tabs.sendMessage(flowTabId,{type:'start',runId:studioFlowRunId,scenes:[{scene:number,title:currentState.title,type:kind,
-      outputPath:folder+'/'+base,projectId:currentState.id,prompt}],
-      opts:{folder:currentState.title,retries:0,gap:0,stallTimeout:120,maxWait:600,settle:4,minSize:250,
-        requireVideoMode:kind==='video',requireImageMode:kind==='image'}});
-    if(!response?.ok) throw new Error(response?.error || 'Flow did not accept '+id+'. Check the Flow Queue log.');
+    const response=await chrome.tabs.sendMessage(flowTabId,{type:'studioGenerateVisual',runId:studioFlowRunId,item:{type:kind,
+      outputPath:folder+'/'+base,projectId:currentState.id,prompt},
+      opts:{stallTimeout:120,maxWait:600,settle:4,minSize:250}});
+    if(!response?.ok) throw new Error(response?.error || 'Flow did not accept '+id+'. Check the Story Studio log.');
     const result=await finished;
     if(!result.success) {
       if(result.submitted===false) {
@@ -688,7 +687,7 @@ async function visualPlanFor(chunk,scenes,plan) {
   return result;
 }
 async function generateVisuals(plan,tl) {
-  const segments=[], shotsTimeline=[];let number=0,chunkStart=0,previousVisual=null;
+  const segments=[], shotsTimeline=[];let chunkStart=0,previousVisual=null;
   clearVisualReview();
   for(const chunk of plan.chunks) {
     await boundary();
@@ -782,7 +781,7 @@ async function generateVisuals(plan,tl) {
             if(existing<0) clipPlan.push(clip);else clipPlan[existing]=clip;
             await saveClipPlan();
           }
-          const asset=await ensureVisual(assetId,shot.type,prompt,++number,
+          const asset=await ensureVisual(assetId,shot.type,prompt,
             shot.type==='image' && !legacyImage(id)?window.duration:undefined);
           const duration=shot.type==='image'?window.duration:Math.min(window.duration,asset.duration);
           if(!Number.isFinite(duration) || duration<=0) throw new Error('Invalid visual duration for '+id);

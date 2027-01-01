@@ -1,5 +1,5 @@
-// Shared extension-origin IndexedDB storage for generated project assets.
-globalThis.FlowMediaStore = (() => {
+// Temporary local recovery for visuals awaiting companion upload.
+globalThis.VisualRecoveryStore = (() => {
   const open = () => new Promise((resolve, reject) => {
     const request = indexedDB.open('flow-studio-media', 1);
     request.onupgradeneeded = () => {
@@ -25,14 +25,6 @@ globalThis.FlowMediaStore = (() => {
       ...asset, key: JSON.stringify([asset.project, asset.kind, asset.index])
     })),
     list: (project) => transact('readonly', (s) => s.index('project').getAll(project)),
-    remove: (project,kind,index) => transact('readwrite',s=>s.delete(JSON.stringify([project,kind,index]))),
-    removeKind: async (project, kind) => {
-      const assets = await transact('readonly', (s) => s.index('project').getAll(project));
-      await Promise.all(assets.filter(a=>a.kind===kind).map(a => transact('readwrite', (s) => s.delete(a.key))));
-    },
-    removeProject: async (project) => {
-      const assets = await transact('readonly', (s) => s.index('project').getAll(project));
-      await Promise.all(assets.map((a) => transact('readwrite', (s) => s.delete(a.key))));
-    }
+    remove: (project,kind,index) => transact('readwrite',s=>s.delete(JSON.stringify([project,kind,index])))
   };
 })();

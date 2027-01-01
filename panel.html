@@ -31,28 +31,6 @@
   }
   h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: -0.01em; }
   .subtitle { font-size: 11px; color: var(--muted); }
-  .tabs {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 6px;
-    margin-bottom: 10px;
-  }
-  .tab-btn {
-    background: #171a23;
-    border: 1px solid var(--border);
-    color: var(--muted);
-    padding: 7px 10px;
-    border-radius: 8px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .tab-btn.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-  }
-  .tab-pane { display: none; }
-  .tab-pane.active { display: block; }
   .card {
     background: var(--card);
     border: 1px solid var(--border);
@@ -111,14 +89,10 @@
   }
   textarea:focus, input:focus, select:focus { border-color: var(--accent); }
   textarea { height: 110px; resize: vertical; margin-top: 4px; }
-  textarea.tall { height: 140px; }
   input[type=file] { font-size: 11px; color: var(--muted); width: 100%; }
   label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
   .hint { font-size: 10.5px; color: var(--muted); margin-top: 5px; }
-  .progress-wrap { height: 6px; background: #0d0f15; border-radius: 99px; overflow: hidden; margin: 6px 0 4px; }
-  .progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), #22c55e); transition: width 0.25s ease; }
-  .stats { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
-  #log, #studioLog {
+  #studioLog {
     background: #0d0f15;
     border: 1px solid var(--border);
     border-radius: 7px;
@@ -145,88 +119,12 @@
 <body>
   <header>
     <div>
-      <h1>Flow Studio</h1>
-      <div class="subtitle">ChatGPT · Claude · ElevenLabs · Google Flow</div>
+      <h1>Story Studio</h1>
+      <div class="subtitle">Claude · ElevenLabs · Google Flow</div>
     </div>
   </header>
 
-  <div class="tabs">
-    <button id="tabFlow" class="tab-btn active">Flow Queue</button>
-    <button id="tabStudio" class="tab-btn">Story Studio</button>
-  </div>
-
-  <!-- TAB 1: WORKING FLOW QUEUE -->
-  <div id="paneFlow" class="tab-pane active">
-    <div class="card">
-      <div class="card-title">
-        <span>1. Scenes JSON</span>
-        <span id="sceneCount" style="color:var(--text);font-weight:500;">0 scenes</span>
-      </div>
-      <input type="file" id="file" accept=".json">
-      <textarea id="json" class="tall" placeholder='[{"title": "My Video", "type": "image", "scene": 1, "prompt": "..."}]'></textarea>
-      <div class="hint">Saves to: <code>Downloads/&lt;title&gt;/&lt;type&gt;/scene_001.ext</code></div>
-    </div>
-
-    <div class="card">
-      <div class="card-title">2. Output &amp; Resume</div>
-      <div class="grid2">
-        <div>
-          <label for="folder">Default title folder</label>
-          <input type="text" id="folder" value="flow_scenes">
-        </div>
-        <div>
-          <label for="from">Start from scene</label>
-          <input type="number" id="from" value="1" min="0">
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <details>
-        <summary>Advanced Timing &amp; Retry</summary>
-        <div class="grid2">
-          <div>
-            <label for="retries">Auto-retries on fail</label>
-            <input type="number" id="retries" value="3" min="0" max="10">
-          </div>
-          <div>
-            <label for="gap">Pause between (sec)</label>
-            <input type="number" id="gap" value="4" min="0">
-          </div>
-          <div>
-            <label for="stallTimeout">Idle stall timeout (sec)</label>
-            <input type="number" id="stallTimeout" value="120" min="30">
-          </div>
-          <div>
-            <label for="maxWait">Hard cap wait (sec)</label>
-            <input type="number" id="maxWait" value="600" min="60">
-          </div>
-        </div>
-        <div class="hint">Waits dynamically while Flow shows it is generating, even past the idle stall timeout.</div>
-      </details>
-    </div>
-
-    <div class="row" style="margin-bottom:10px;">
-      <button id="start" class="primary">Start Queue</button>
-      <button id="stop" class="danger">Stop</button>
-    </div>
-
-    <div class="card">
-      <div class="card-title">
-        <span>Progress</span>
-        <button id="clearLog" class="ghost">Clear</button>
-      </div>
-      <div class="progress-wrap"><div id="progressBar" class="progress-bar"></div></div>
-      <div class="stats">
-        <span id="statusText">Idle</span>
-        <span id="progressText">0 / 0</span>
-      </div>
-      <div id="log" style="margin-top:8px;"></div>
-    </div>
-  </div>
-
-  <!-- TAB 2: NO-API-KEY STORY STUDIO -->
-  <div id="paneStudio" class="tab-pane">
+  <main id="storyStudio">
     <div class="card">
       <div class="card-title">1. Local companion</div>
       <label for="companionToken">Pairing token</label>
@@ -354,14 +252,12 @@
       </div>
       <div id="studioLog"></div>
     </div>
-  </div>
+  </main>
 
   <script src="companion-client.js"></script>
-  <script src="media-store.js"></script>
-  <script src="media-render.js"></script>
   <script src="studio-timing.js"></script>
   <script src="visual-plan.js"></script>
-  <script src="panel.js"></script>
+  <script src="studio-ui.js"></script>
   <script src="json-repair.js"></script>
   <script src="pipeline.js"></script>
 </body>

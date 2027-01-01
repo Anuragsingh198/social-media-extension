@@ -1,7 +1,6 @@
 (() => {
-  if (window.__flowBulkVersion===2) return;
-  window.__flowBulkVersion=2;
-  window.__flowBulk = true;
+  if (window.__storyStudioFlowVersion===3) return;
+  window.__storyStudioFlowVersion=3;
 
   let running = false;
   let stopRequested = false;
@@ -52,10 +51,10 @@
 
   // ---------- virtual cursor overlay & realistic click ----------
   function ensureCursor() {
-    let cur = document.getElementById('__flowBulkCursor');
+    let cur = document.getElementById('__storyStudioCursor');
     if (cur) return cur;
     cur = document.createElement('div');
-    cur.id = '__flowBulkCursor';
+    cur.id = '__storyStudioCursor';
     cur.style.cssText = [
       'position:fixed', 'z-index:2147483647', 'pointer-events:none',
       'width:18px', 'height:18px', 'border-radius:50%',
@@ -70,7 +69,7 @@
   }
 
   function removeCursor() {
-    const cur = document.getElementById('__flowBulkCursor');
+    const cur = document.getElementById('__storyStudioCursor');
     if (cur) cur.remove();
   }
 
@@ -247,50 +246,17 @@
   }
 
   // ---------- downloading ----------
-  function sanitizeSegment(str, fallback) {
-    const clean = String(str || '')
-      .replace(/[\\/:*?"<>|]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-    return clean || fallback;
-  }
-
-  async function save(url, baseName, kind, project, index, outputPath, projectId) {
-    let target = url;
-    let ext = kind === 'video' ? 'mp4' : 'png';
-    try {
-      const res = await fetch(url, { credentials: 'include' });
-      const blob = await res.blob();
-      if (blob.type.startsWith('image/')) {
-        ext = blob.type.split('/')[1].replace('jpeg', 'jpg').split(';')[0];
-      } else if (blob.type.startsWith('video/')) {
-        ext = blob.type.split('/')[1].replace('quicktime', 'mov').split(';')[0];
-      }
-      target = await new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.readAsDataURL(blob);
-      });
-    } catch (e) {
-      if (url.startsWith('blob:')) throw e;
-    }
-    if (!target.startsWith('data:')) {
-      const response = await fetch(target, { credentials: 'include' });
-      if (!response.ok) throw new Error('Could not read generated media.');
-      const blob = await response.blob();
-      target = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(blob);
-      });
-    }
-    const stored = await chrome.runtime.sendMessage({ type: 'storeAsset', url: target, project, kind, index, outputPath, projectId });
-    if (!stored?.ok) throw new Error(stored?.error || 'Could not store media.');
-    if(stored.localPath) return stored.localPath;
-    const dl = await chrome.runtime.sendMessage({ type: 'download', url: target, filename: `${baseName}.${ext}` });
-    if (!dl || !dl.ok) throw new Error(dl ? dl.error : 'download failed');
-    return `${baseName}.${ext}`;
+  async function saveVisual(url,kind,outputPath,projectId) {
+    const response=await fetch(url,{credentials:'include'});
+    if(!response.ok) throw new Error('Could not read generated media.');
+    const blob=await response.blob();
+    const dataUrl=await new Promise((resolve,reject)=>{
+      const reader=new FileReader();
+      reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob);
+    });
+    const stored=await chrome.runtime.sendMessage({type:'storeAsset',url:dataUrl,kind,outputPath,projectId});
+    if(!stored?.ok) throw new Error(stored?.error || 'Could not store media.');
+    return stored.localPath;
   }
 
   async function selectMediaMode(kind='video') {
@@ -333,133 +299,62 @@
     }
   }
 
-  // ---------- main loop: one scene at a time with dynamic wait & auto-retry ----------
-  async function run(scenes, opts) {
-    running = true;
-    stopRequested = false;
+  // ---------- Generate one Story Studio visual ----------
+  async function generateStudioVisual(item,opts) {
+    running=true;stopRequested=false;
     let submitted=false;
-    const { prompt, button } = await chrome.storage.local.get(['prompt', 'button']);
-    if(opts.requireVideoMode || opts.requireImageMode) {
-      try {await selectMediaMode(opts.requireImageMode?'image':'video');}
-      catch(e) {report('Stopped: '+e.message,{finished:true,success:false,submitted,error:e.message});running=false;removeCursor();return;}
-    }
-    const seen = new Set(allMedia().map((m) => m.url));
-    const done = [];
-    const maxRetries = Math.max(0, Number(opts.retries ?? 3));
-
     try {
-      for (const [index, item] of scenes.entries()) {
-        if (stopRequested) break;
-        const name = `scene_${String(item.scene).padStart(3, '0')}`;
-        const expectedType = item.type ? String(item.type).toLowerCase() : null;
-        const titleFolder = sanitizeSegment(item.title || opts.folder, 'flow_scenes');
-
-        let succeeded = false;
-        let lastReason = '';
-
-        for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
-          if (stopRequested) break;
-          if(unusualActivityWarning()) throw activityWarningError();
-          const label = attempt === 1
-            ? `${index + 1}/${scenes.length}: generating ${name}`
-            : `${index + 1}/${scenes.length}: retrying ${name} (attempt ${attempt}/${maxRetries + 1})`;
-          report(label, { progress: { current: index, total: scenes.length, scene: item.scene, attempt } });
-
-          const box = (prompt && document.querySelector(prompt.selector)) || autoFindPrompt();
-          if (!box) throw new Error('Prompt box not found on this page.');
-          await moveAndClick(box);
-          if(stopRequested) break;
-          typeInto(box, item.prompt);
-          await sleep(800);
-          if (!promptMatches(box,item.prompt)) {
-            lastReason = `Prompt for ${name} did not match the Flow editor. Nothing was submitted.`;
-            continue;
-          }
-
-          // Wait up to 5s for the Generate button to become enabled after typing
-          let btn = (button && document.querySelector(button.selector)) || autoFindGenerateButton(box);
-          for (let w = 0; w < 10; w++) {
-            if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') break;
-            await sleep(500);
-            btn = (button && document.querySelector(button.selector)) || autoFindGenerateButton(box);
-          }
-          if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
-            lastReason = 'Generate button is missing or disabled.';
-            await sleep(2000);
-            continue;
-          }
-
-          // Mark everything currently on page as seen before clicking Generate
-          if(stopRequested) break;
-          if(unusualActivityWarning()) throw activityWarningError();
-          allMedia().forEach((m) => seen.add(m.url));
-          submitted=true;
-          await moveAndClick(btn);
-          report(`Clicked Generate for ${name}, waiting...`);
-
-          const result = await waitForMedia(seen, opts, expectedType);
-          if (result.status === 'stopped') break;
-
-          if (result.status === 'error') {
-            lastReason = result.reason;
-            report(`Failed ${name}: ${result.reason}${attempt <= maxRetries ? ' — retrying...' : ''}`);
-            await sleep(3000);
-            continue;
-          }
-
-          for (const [n, media] of result.items.entries()) {
-            seen.add(media.url);
-            const typeFolder = sanitizeSegment(
-              item.type || (media.kind === 'video' ? 'video' : 'image'),
-              media.kind
-            );
-            const fullBase = `${titleFolder}/${typeFolder}/${name}${n ? `_${n + 1}` : ''}`;
-            const savedPath = await save(media.url, fullBase, media.kind, item.title || opts.folder, `${String(item.scene).padStart(6, '0')}_${n}`, item.outputPath ? item.outputPath+(n?'_variant_'+n:'') : undefined, item.projectId);
-            report(`Saved ${savedPath}`);
-          }
-
-          done.push(item.scene);
-          succeeded = true;
-          report(`Done ${name}`, { done: item.scene, progress: { current: index + 1, total: scenes.length, scene: item.scene } });
-          break;
-        }
-
-        if (stopRequested) break;
-        if (!succeeded) {
-          throw new Error(`Could not generate ${name} after ${maxRetries + 1} attempts (${lastReason}).`);
-        }
-
-        if (index < scenes.length - 1) await sleep(opts.gap * 1000);
+      await selectMediaMode(item.type);
+      if(stopRequested) throw new Error('Stopped before generation.');
+      const seen=new Set(allMedia().map(m=>m.url));
+      const box=autoFindPrompt();
+      if(!box) throw new Error('Prompt box not found on this page.');
+      await moveAndClick(box);
+      if(stopRequested) throw new Error('Stopped before generation.');
+      typeInto(box,item.prompt);
+      await sleep(800);
+      if(!promptMatches(box,item.prompt)) throw new Error('Prompt did not match the Flow editor. Nothing was submitted.');
+      let btn=autoFindGenerateButton(box);
+      for(let i=0;i<10 && (!btn || btn.disabled || btn.getAttribute('aria-disabled')==='true');i++) {
+        await sleep(500);btn=autoFindGenerateButton(box);
       }
-
-      report(
-        stopRequested ? `Stopped. ${done.length} saved.` : `Finished! ${done.length} saved.`,
-        { finished: true, success: !stopRequested, submitted }
-      );
-    } catch (e) {
-      report(`Stopped: ${e.message} (${done.length} saved)`, { finished: true, success:false, submitted, error:e.message });
-    } finally {
-      removeCursor();
-      running = false;
-    }
+      if(!btn || btn.disabled || btn.getAttribute('aria-disabled')==='true') throw new Error('Generate button is missing or disabled.');
+      if(stopRequested) throw new Error('Stopped before generation.');
+      if(unusualActivityWarning()) throw activityWarningError();
+      allMedia().forEach(m=>seen.add(m.url));
+      submitted=true;
+      await moveAndClick(btn);
+      report('Clicked Generate for '+item.outputPath+', waiting...');
+      const result=await waitForMedia(seen,opts,item.type);
+      if(result.status==='stopped') throw new Error('Generation stopped.');
+      if(result.status==='error') throw new Error(result.reason);
+      const media=result.items[0];
+      if(!media) throw new Error('Flow returned no visual.');
+      const saved=await saveVisual(media.url,media.kind,item.outputPath,item.projectId);
+      report('Saved '+saved,{finished:true,success:true,submitted});
+    } catch(e) {
+      report('Stopped: '+e.message,{finished:true,success:false,submitted,error:e.message});
+    } finally {removeCursor();running=false;}
   }
 
-  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if(msg.type==='flowVideoPreflight' || msg.type==='flowMediaPreflight') {
-      const kind=msg.kind==='image'?'image':'video';
-      selectMediaMode(kind).then(()=>sendResponse({ok:true}),e=>sendResponse({ok:false,error:e.message}));
+  chrome.runtime.onMessage.addListener((msg,sender,sendResponse)=>{
+    if(msg.type==='flowMediaPreflight') {
+      selectMediaMode(msg.kind==='image'?'image':'video').then(()=>sendResponse({ok:true}),
+        e=>sendResponse({ok:false,error:e.message}));
       return true;
     }
-    if (msg.type === 'start') {
-      if (running) {
-        report('Already running.');
-        sendResponse({ok:false,error:'Flow queue is already running.'});
-        return;
+    if(msg.type==='studioGenerateVisual') {
+      if(running) {sendResponse({ok:false,error:'A Story Studio visual is already generating.'});return;}
+      if(!msg.runId || !msg.item?.outputPath || !msg.item?.projectId ||
+        !['image','video'].includes(msg.item.type) || typeof msg.item.prompt!=='string') {
+        sendResponse({ok:false,error:'Invalid Story Studio visual request.'});return;
       }
-      activeRunId=msg.runId || null;
-      run(msg.scenes, msg.opts);
+      activeRunId=msg.runId;
+      generateStudioVisual(msg.item,msg.opts || {});
+      sendResponse({ok:true});return;
     }
-    if (msg.type === 'stop' && (!msg.runId || msg.runId===activeRunId)) { stopRequested = true; report('Stopping...'); }
-    sendResponse({ ok: true });
+    if(msg.type==='studioStopVisual' && msg.runId===activeRunId) {
+      stopRequested=true;report('Stopping...');sendResponse({ok:true});return;
+    }
   });
 })();
