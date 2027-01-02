@@ -61,7 +61,7 @@ def create_app(root=None, announce=False):
         if request.method == "PUT":
             match = re.fullmatch(r"/v1/file/projects/([^/]+)/(.+)", path)
             project = match[1] if match else None
-        elif request.method == "POST" and path in ("/v1/import-download", "/v1/normalize-audio", "/v1/claude", "/v1/tts", "/v1/render", "/v1/prompts/edit", "/v1/prompts/activate", "/v1/prompts/default", "/v1/prompts/archive"):
+        elif request.method == "POST" and (path.startswith("/v1/refinement/") and not path.endswith("/list") or path in ("/v1/import-download", "/v1/import-visual-download", "/v1/fit-narration", "/v1/normalize-audio", "/v1/claude", "/v1/tts", "/v1/render", "/v1/settings/save", "/v1/prompts/edit", "/v1/prompts/activate", "/v1/prompts/default", "/v1/prompts/archive")):
             try:
                 data = json.loads(await request.body())
                 project = data.get("project")
@@ -135,7 +135,7 @@ def create_app(root=None, announce=False):
     @app.get("/v1/health")
     async def health():
         return {"ok": True, "ffmpeg": await service.media.health(), "elevenLabsApi": bool(os.getenv("ELEVENLABS_API_KEY")),
-            "claudeApi": bool(os.getenv("ANTHROPIC_API_KEY") and os.getenv("ANTHROPIC_MODEL")), "backendWorkflows": True, "cloudSync": True, "storageBrowser": True, "contextAuthority": True, "promptVersions": True}
+            "claudeApi": bool(os.getenv("ANTHROPIC_API_KEY") and os.getenv("ANTHROPIC_MODEL")), "backendWorkflows": True, "cloudSync": True, "storageBrowser": True, "contextAuthority": True, "promptVersions": True, "narrationTiming": True, "promptRefinement": True}
 
     @app.post('/v1/context/load')
     async def context_load(request: Request):
@@ -146,6 +146,21 @@ def create_app(root=None, announce=False):
         # Access records and encryption material never leave the backend.
         return {'project': project, 'source': result['source'], 'revision': result['revision']}
 
+    @app.post('/v1/settings/{action}')
+    async def project_settings(request: Request, action: str):
+        from . import settings
+        data=await payload(request);project=data.get('project')
+        key=authorize(request,project,action=='save')
+        if action=='load':
+            await service.cloud.load_context(project,key)
+            return settings.inspect(json.loads(service.repository.checkpoint(project)))
+        if action!='save':raise ServiceError('Unknown settings action.',404)
+        if data.get('cloudRequired') and not service.cloud.linked(project):raise ServiceError('This project must be linked to cloud storage before saving here.',409)
+        active=service.access.active(project)
+        if service.workflows.public(project)['active'] or active and active['owner']!='Cloud write':
+            raise ServiceError('Stop production before editing project settings.',409)
+        return settings.patch(service,project,{**data,'lease':credentials(request)[1]})
+
     @app.post('/v1/prompts/{action}')
     async def project_prompts(request: Request, action: str):
         from .storage_browser import redact
@@ -155,9 +170,10 @@ def create_app(root=None, announce=False):
         if action == 'list':
             result = await service.cloud.load_context(project, key)
             return {'project': project, 'source': result['source'], 'revision': result['revision'],
-                'registry': redact(result['context']['prompts'])}
+                'registry': redact(service.context.import_prompts(project,persist=False))}
         if action not in ('edit', 'activate', 'default', 'archive'):
             raise ServiceError('Unknown prompt action.', 404)
+        if data.get('cloudRequired') and not service.cloud.linked(project):raise ServiceError('This project must be linked to cloud storage before saving here.',409)
         # The middleware may hold a temporary write lease; a running workflow may not edit prompts.
         if service.workflows.public(project)['active']:
             raise ServiceError('Stop the project before changing prompts.', 409)
@@ -182,6 +198,43 @@ def create_app(root=None, announce=False):
                 raise ServiceError('Prompt changed. Refresh before archiving.', 409)
             result = service.context.archive(project, name)
         return {'project': project, 'result': result}
+
+    @app.post('/v1/refinement/{action}')
+    async def scene_refinement(request: Request, action: str):
+        from .refinements import Refinements
+        data=await payload(request);project=data.get('project')
+        authorize(request,project,action!='list')
+        repair=Refinements(service)
+        if action=='list':
+            key=authorize(request,project)
+            await service.cloud.load_context(project,key)
+            state=repair.state(project)
+            from .storage_browser import redact
+            return {'project':project,'config':repair.config(state),'tasks':redact(state.get('video',{})),'history':redact(repair.load(project))}
+        if action not in ('record','prepare','finish','apply','edit','request','configure','regenerate'):
+            raise ServiceError('Unknown scene repair action.',404)
+        active=service.access.active(project)
+        if action in ('edit','request','configure','regenerate') and (service.workflows.public(project)['active'] or active and active['owner']!='Cloud write'):
+            raise ServiceError('Stop the workflow before editing scene recovery settings.',409)
+        item=data.get('item')
+        if action=='configure':
+            config=data.get('config',{})
+            if not isinstance(config,dict) or type(config.get('autoEnabled')) is not bool or type(config.get('continueIndependent')) is not bool or type(config.get('maxAttempts')) is not int or not 0<=config['maxAttempts']<=5:
+                raise ServiceError('Choose a repair limit from 0 to 5 and explicit on/off settings.')
+            state=repair.state(project);state.setdefault('settings',{})['promptRefinement']={k:config[k] for k in ('autoEnabled','maxAttempts','continueIndependent')}
+            service.context.import_prompts(project)
+            repair.checkpoint(project,state)
+            return {'config':repair.config(state)}
+        if not valid_id(item):raise ServiceError('Invalid scene item.')
+        if action=='regenerate':return repair.regenerate(project,item,data.get('expectedFile'))
+        if action=='record':return repair.record(project,item)
+        if action=='prepare':return repair.prepare(project,item)
+        if action=='finish':return repair.finish(project,item,data.get('operation'),data.get('response'))
+        if action=='apply':return repair.apply(project,item,data.get('version'))
+        if action=='edit':return repair.edit(project,item,data.get('prompt'))
+        state,entry,_=repair.eligible(project,item)
+        entry['repairRequested']=True;state['status']='paused';repair.checkpoint(project,state)
+        return {'queued':True,'message':'Run/resume will ask Claude to repair this format error.'}
 
     @app.post("/v1/workflow/{action}")
     async def workflow_action(request: Request, action: str):
@@ -242,7 +295,7 @@ def create_app(root=None, announce=False):
         data = await payload(request)
         project = data.get('project')
         key = authorize(request, project)
-        content = await StorageBrowser(service).cloud_file(project, key, data.get('path'))
+        content = await StorageBrowser(service).cloud_file(project, key, data.get('path'), data.get('revision'))
         return Response(content, media_type='application/octet-stream')
 
     @app.post('/v1/storage/sync-all')
@@ -454,12 +507,50 @@ def create_app(root=None, announce=False):
             raise ServiceError('Downloaded file has no audio stream.')
         return {'file': file, **info}
 
+    @app.post('/v1/import-visual-download')
+    async def import_visual_download(request: Request):
+        data = await payload(request)
+        project, base, source = data.get('project'), data.get('base'), data.get('source')
+        authorize(request, project, True)
+        if not isinstance(base, str) or not re.fullmatch('[a-zA-Z0-9_-]{1,160}', base) or not isinstance(source, str) or not Path(source).is_absolute():
+            raise ServiceError('Invalid video download import.')
+        downloads = Path(os.getenv('FLOW_STUDIO_DOWNLOADS') or Path.home()/'Downloads').resolve()
+        real = Path(source).resolve()
+        if not real.is_relative_to(downloads) or real == downloads:
+            raise ServiceError('Video download must be inside the local Downloads folder.')
+        if real.suffix.lower() not in ('.mp4', '.webm', '.mov') or not real.is_file() or not 0 < real.stat().st_size <= 256*1024*1024:
+            raise ServiceError('Invalid video download.')
+        info = await service.media.probe(real)
+        if 'video' not in info['streams']:
+            raise ServiceError('Downloaded file has no video stream.')
+        authorize(request, project, True)
+        raw = real.read_bytes()
+        file = 'videos/'+base+real.suffix.lower()
+        path = service.files.safe_file('projects/'+project+'/'+file)
+        if path.exists() and path.read_bytes() != raw:
+            raise ServiceError('A different video already exists for this attempt. Both files were retained.', 409)
+        if not path.exists():
+            service.write(project, credentials(request)[1], 'projects/'+project+'/'+file, raw)
+        return {'file': file, **info}
+
     @app.post('/v1/normalize-audio')
     async def normalize_audio(request: Request):
         data = await payload(request)
         project = data.get('project')
         authorize(request, project, True)
         return await service.media.normalize(project, data.get('file'), lambda path, content: service.write(project, credentials(request)[1], path, content))
+
+    @app.post('/v1/fit-narration')
+    async def fit_audio(request: Request):
+        from .narration_timing import fit_narration
+        data = await payload(request)
+        project = data.get('project')
+        authorize(request, project, True)
+        async def guard():
+            authorize(request, project, True)
+            if service.cloud.linked(project):
+                await service.cloud.guard(project, force=True)
+        return await fit_narration(service, project, data.get('sources'), guard)
 
     @app.post('/v1/probe')
     async def probe(request: Request):
@@ -495,7 +586,7 @@ def create_app(root=None, announce=False):
         if result.get("stop_reason") == "max_tokens":
             raise ServiceError("Claude output was truncated. Increase max tokens or shorten the story.")
         text = "\n".join(c["text"] for c in result.get("content", []) if c.get("type") == "text")
-        if data.get("task") in ("story", "scenes", "visuals"):
+        if data.get("task") in ("story", "scenes", "visuals") or re.fullmatch(r"refinement_[a-f0-9]{32}",str(data.get("task", ""))):
             service.write(project, lease, f"projects/{project}/assets/{data['task']}-response.txt", text.encode())
         return {"text": text}
 

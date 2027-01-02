@@ -28,6 +28,12 @@ function Project() {
         <Action id="btnProtectProject" hidden>Set password for selected project</Action><Action id="btnLockProject" hidden>Lock project</Action></div>
       <Hint id="accessStatus">Select an existing project to unlock it, or create a new project.</Hint>
       <TextArea id="studioIdea" label="Story description" placeholder="Topic, language, tone, audience and desired length" rows={5}/>
+      <div id="newProjectLength">
+        <Select id="videoLengthPreset" label="Video length (new project)" defaultValue="medium"><option value="short">Short · 1 minute</option><option value="medium">Mid-length · 5 minutes</option><option value="long">Long · 10–15 minutes</option><option value="custom">Custom minutes</option></Select>
+        <div id="customVideoLength" hidden><Field id="videoLengthMinutes" label="Custom length in minutes" type="number" min="0.5" max="180" step="0.5" defaultValue="10"/></div>
+        <Hint>Narration target; actual duration depends on the voice. Shorts default to 9:16. Length is saved when the project is created.</Hint>
+      </div>
+      <Hint id="savedVideoLength"/>
       <div className="grid2"><Select id="studioRatio" label="Aspect ratio"><option>16:9</option><option>9:16</option><option>1:1</option></Select>
         <Field id="clipSeconds" label="Expected clip length (sec)" type="number" min="1" max="10" defaultValue="10"/></div>
       <div className="grid2"><Select id="visualMode" label="Visuals"><option value="video">Video</option><option value="image">Images</option><option value="mixed">Mixed</option></Select>
@@ -75,6 +81,8 @@ function Recovery() {
     <Action id="btnRetry">Reset item for retry</Action>
     <Field id="recoveryImage" label="Existing Flow image for this item" type="file" accept="image/png,image/jpeg,image/webp"/>
     <Action id="btnImportImage">Import image for this item</Action>
+    <Field id="recoveryVideo" label="Existing Flow video for this item" type="file" accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"/>
+    <Action id="btnImportVideo">Import video for this item</Action>
     <Field id="recoveryAudio" label="Existing ElevenLabs audio file" type="file" accept="audio/*,.mp3,.wav,.m4a,.ogg,.webm"/>
     <Action id="btnImportAudio">Import for this chunk</Action>
     <Field id="versionNumber" label="ElevenLabs version number for this chunk" type="number" min="1" placeholder="Version number"/>

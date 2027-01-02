@@ -247,7 +247,7 @@
             (site==='claude' && ['scenes','visuals'].includes(task) && completePlanJson(nowText) && Date.now()-stableAt>=10000)) {
             const resultText=(task==='script' || task==='story') ? (getLastMarkdown(site) || nowText) : nowText;
             report(`Captured ${site} response for ${task}.`, { finished: true });
-            if(['story','scenes','visuals'].includes(task)) {
+            if(['story','scenes','visuals'].includes(task) || /^refinement_[a-f0-9]{32}$/.test(task)) {
               const saved=await sendWorker({type:'storeTextResponse',task,text:resultText,projectId});
               if(!saved?.ok) throw new Error(saved?.error || 'Could not save writer response.');
             }

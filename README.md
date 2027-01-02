@@ -101,3 +101,47 @@ For cloud-linked projects, MongoDB now stores encrypted committed project contex
 Select and unlock a project, open **Prompt History**, then **Load prompt history**. Edit a template and **Save as new version**, **Activate selected version**, or **Restore saved default**. Existing Save master prompts also records versions. Stop production before editing. New submissions retain their master-version references and settings; completed audio/images remain completed, and legacy attempts are not assigned invented history. See [migration details](docs/centralized-storage-plan.md).
 
 Stop any production run, restart `.venv/bin/python companion/server.py` with the same `.env` and storage directory, then reload this unpacked extension to activate the new controls.
+
+### New-project video length
+
+When **New project** is selected, choose **Short · 1 minute**, **Mid-length · 5 minutes** (default), **Long · 10–15 minutes**, or **Custom minutes** (0.5–180). Shorts default to 9:16. Create project saves the preset and target/range in seconds as `videoLength`; saved projects show a read-only summary. Existing projects retain their original behavior. The target guides story and scene planning; actual audio timing determines the final runtime. MongoDB context and new task provenance include the saved target, and R2 restoration preserves it.
+
+### Narration timing and generated-video recovery
+
+Claude receives the saved runtime target. Before any visual task exists, the Python companion fits modest narration differences with a pitch-preserving 0.8–1.25× tempo adjustment into separate WAV files, scales alignment timestamps, and retains the original audio. Larger differences stop for review before generating visuals. Long videos already inside the selected 10–15 minute range retain their measured duration. Completed or unconfirmed visual work freezes the established audio timing; no existing clips are reset to force a new runtime.
+
+`assets/timing-report.json` records target versus measured narration, chunk/scene boundaries, frames and visual coverage. Assembly rejects gaps or coverage mismatches, and final output is checked against narration with a 0.2-second container/encoder tolerance. Timed-copy receipts, source references, alignment, timing reports and final timing are included in MongoDB project context/R2 sync.
+
+Generated Flow media is downloaded through the extension context for supported Google media hosts, with the page reader retained as a fallback. A reference is staged in the generating Chrome profile before downloading; downloaded bytes stay staged until the companion confirms storage. Resume in that profile retries the transfer without generating a second clip. Signed media URLs and browser credentials are not added to shared project storage. Expired URLs or missing profile staging require importing the correct provider download.
+
+For a clip already generated before this recovery support, download the correct clip in Flow, open Recovery, enter its interrupted item ID, choose **Existing Flow video for this item**, then **Import video for this item** and resume. This verifies and attaches the clip while keeping prior completed assets. Restart the Python companion, reload the extension and refresh Flow after upgrading; the adapter refuses an obsolete content script to prevent duplicate listeners/submissions.
+
+For videos, Story Studio uses the generated clip's own **Download → Original size** control as its primary transfer path. It verifies the selected editor against the saved submitted prompt and editor asset path, allowing Flow to replace preview blob URLs or retain hidden preview videos. It records a download capture before clicking, excludes prior/unrelated downloads, rejects ambiguous matches, waits for Chrome to mark the download complete, and verifies the video through FFprobe before importing it. Pending captures remain recoverable on resume in that profile. The Python companion must also be updated to provide the native-video import endpoint. Refresh an older Flow tab after reloading the extension; it must not retain the previous content-script listener.
+
+Video downloads now use the icon as the primary path. Flow may replace the gallery preview URL when the editor opens and retain hidden previews; Story Studio matches the exact submitted prompt or a previously verified editor asset path instead. It retries an interrupted transfer from the matching editor on resume. Reload the extension and refresh Flow once to activate content-script version 6.
+
+If Flow reports that a result was blocked under its child-safety rules, Story Studio records the task as blocked and stops automatic generation and download attempts. Review the provider notice and use Send feedback if you believe it is an error. The extension does not change prompts in response to this block or override the provider's decision.
+
+### Scene prompt repair and recovery
+
+After restarting the Python companion, reloading the extension and refreshing the Claude and Flow tabs, open **Scene Recovery** and load the selected unlocked project. Automatic format repair is off for existing projects until enabled. Save the on/off setting, maximum Claude operations per scene (0–5), and whether independent scenes should continue while others need review.
+
+Only an explicit format, length or unsupported-syntax diagnosis can invoke Claude repair. Content/safety blocks and ambiguous prompt rejections require manual/provider review; credits, network failures and uncertain submissions retain the existing recovery path. Safety blocks cannot be reclassified through these repair controls. Story Studio never rewrites and retries a safety-blocked prompt.
+
+**Queue Claude format repair** reserves a repair on Run / resume. **Save edited repair** creates a draft, and **Apply saved repair** queues it for a new attempt. **Regenerate this scene** queues a completed task after confirmation, retains its previous file and receipt, and uses a new attempt filename. Stop production before editing settings or drafts. The editable master is `scene-prompt-refinement.md` in **Prompt History**; keep `{{context}}`. Each Claude call pins the active master version and receives the saved story, scene, exact narration, neighboring scenes, characters, style and clip duration.
+
+The backend retains immutable repair operations, original/revised prompts, rejection reasons and successful version/asset references in `assets/scene-refinements.json`. The existing encrypted MongoDB context and verified R2 snapshot carry this journal and its files to another device. Stable project-relative asset references resolve through that snapshot's permanent object manifest; presigned URLs are not saved in the history. A reserved Claude operation with an uncertain result is not blindly repeated: a saved per-operation response is recovered, otherwise review is required. Independent scenes can continue; connected clips wait for their predecessor, and final assembly stops until every required narration window has footage. No placeholder footage or silent timing gaps are inserted.
+
+### View saved cloud project context
+
+Unlock a project in Studio, open **Project Context**, then choose **Load cloud context**. Browse the overview, stored story/scenes, settings, master prompt versions, workflow state, assets, generation history and full redacted context. **Download context JSON** exports the displayed metadata and file references. Media previews remain available in Cloud Storage.
+
+The viewer reads the verified saved cloud revision through the existing authorized storage API. Pending local edits appear after sync; viewing does not upload, edit, or resume the project. Script previews are bound to the displayed revision and request a reload if that revision changes. Password records and credential fields remain excluded by backend redaction.
+
+### Edit cloud preferences and preview media
+
+In **Project Context → Settings**, use **Load settings editor**, edit an available preference, then **Save settings to cloud**. Stop production first. Stale changes and active sessions are rejected. The backend updates only supported preferences and waits for verified MongoDB/R2 sync; audio/image/video receipts, task progress, attempts and render records stay intact. Voice fields lock after narration starts, visual preferences lock after planning starts, rendered-output preferences lock for an existing render, and the creation-only video-length target stays fixed.
+
+In **Project Context → Master prompts**, use the existing versioned prompt editor. Saving adds a version; it does not recreate completed scripts, audio or scenes. Older versions and generation bindings remain available. Future generation uses the selected active template.
+
+**Project Context → Assets** now includes a searchable media library with image, video and audio filters, on-demand previews, playback controls and downloads. Cloud Storage and Local Storage also have a media-preview browser. Cloud previews stay bound to their displayed revision. Navigation is grouped into Create, Project & Media, and Tools & Help; overview cards, readable scenes, task rows and activity lists replace raw metadata in the main project views. Full context remains available for advanced inspection.

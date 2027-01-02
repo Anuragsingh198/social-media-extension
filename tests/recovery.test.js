@@ -55,7 +55,7 @@ test('saved visual recovery works without access to staging and retains attempt 
   const state=project();state.video.shot={status:'inflight',base:'shot_r3',kind:'video'};
   const h=workflowHarness(state);
   h.context.Companion.list=async()=>[{path:'projects/project-1/videos/shot_r3.mp4',size:20}];
-  h.context.Companion.post=async route=>{assert.equal(route,'/v1/probe');return {duration:8};};
+  h.context.Companion.post=async route=>{assert.equal(route,'/v1/probe');return {duration:8,streams:['video']};};
   const result=await h.evaluate("ensureVisual('shot','video','prompt')");
   assert.equal(result.base,'shot_r3');assert.equal(result.duration,8);
 });
@@ -102,4 +102,39 @@ test('completed render returns without submitting or rewriting output',async()=>
   const state=project();state.render={status:'complete',job:'old-job'};
   const h=workflowHarness(state);h.context.Companion.exists=async()=>true;
   await h.evaluate('assemble({},[])');assert.equal(h.calls.length,0);
+});
+
+test('manual video import verifies the clip and preserves prior audio and images',async()=>{
+  const state=project();state.video.shot={status:'inflight',kind:'video',base:'shot_r2'};
+  state.video.previous={status:'done',kind:'image',file:'images/previous.webp'};
+  state.audio.c={status:'done',file:'audio/c.wav',duration:9};
+  const h=workflowHarness(state);h.element('projectSelect').value=state.id;h.element('retryId').value='shot';
+  h.element('recoveryVideo').files=[new Blob(['a'.repeat(300)],{type:'video/mp4'})];
+  let saved;h.context.Companion.text=async()=>JSON.stringify(state);h.context.Companion.put=async()=>{};
+  h.context.Companion.post=async()=>({duration:8,streams:['video']});
+  h.context.Companion.write=async(_file,text)=>{saved=JSON.parse(text);};
+  await h.element('btnImportVideo').onclick();
+  assert.equal(saved.video.shot.status,'done');assert.equal(saved.video.shot.duration,8);
+  assert.equal(saved.video.shot.base,'shot_r2');assert.deepEqual(saved.audio,state.audio);assert.deepEqual(saved.video.previous,state.video.previous);
+});
+test('recovery never marks a non-video file as a completed clip',async()=>{
+  const state=project();state.video.shot={status:'inflight',kind:'video',base:'shot'};
+  const h=workflowHarness(state);h.context.Companion.list=async()=>[{path:'projects/project-1/videos/shot.mp4',size:20}];
+  h.context.Companion.post=async()=>({duration:8,streams:['audio']});
+  await assert.rejects(h.evaluate("ensureVisual('shot','video','prompt')"),/not a valid video/);assert.equal(state.video.shot.status,'inflight');
+});
+
+test('Flow safety blocks persist as blocked tasks and cannot silently resubmit on resume',async()=>{
+  const state=project(),h=workflowHarness(state);let generated=0;
+  h.context.prepareFlowVisual=async()=>{};
+  h.context.generateVisual=async()=>{generated++;return {success:false,submitted:true,errorCode:'FLOW_CONTENT_BLOCKED',error:'Flow blocked this generation under its child-safety rules.'};};
+  await assert.rejects(h.evaluate("ensureVisual('shot','video','Original scene prompt')"),/child-safety/);
+  assert.equal(state.video.shot.status,'blocked');assert.equal(state.video.shot.errorCode,'FLOW_CONTENT_BLOCKED');
+  await assert.rejects(h.evaluate("ensureVisual('shot','video','Original scene prompt')"),/child-safety/);assert.equal(generated,1);
+});
+
+test('recovering a blocked provider result records the block without trying its download',async()=>{
+  const state=project();state.video.shot={status:'inflight',kind:'video',base:'shot'};
+  const h=workflowHarness(state);h.context.chrome.runtime.sendMessage=async()=>({ok:false,errorCode:'FLOW_CONTENT_BLOCKED',error:'Flow blocked this result. Review its provider notice.'});
+  await assert.rejects(h.evaluate("ensureVisual('shot','video','Saved full scene prompt')"),/Flow blocked/);assert.equal(state.video.shot.status,'blocked');
 });

@@ -49,3 +49,54 @@ test('prompt history creates and restores versions through FastAPI without reset
     const state=await project.readState();expect(state.audio).toEqual(project.state.audio);expect(state.video).toEqual(project.state.video);expect(state.render).toEqual(project.state.render);expect(project.errors).toEqual([]);
   }finally{await project.cleanup();}
 });
+
+
+test('video length is available only during creation and persists for new shorts and custom projects',async({page})=>{
+  const project=await studio(page,{pythonBackend:true});
+  try{
+    await expect(page.locator('#studioTitle')).toHaveValue('Existing story');
+    await expect(page.locator('#newProjectLength')).toBeHidden();
+    for(const [preset,minutes,seconds] of [['short','',60],['custom','7.5',450]] as const){
+      await page.locator('#projectSelect').selectOption('');
+      await expect(page.locator('#newProjectLength')).toBeVisible();
+      await page.locator('#videoLengthPreset').selectOption(preset);
+      if(preset==='custom'){
+        await page.locator('#videoLengthMinutes').fill('0');
+        await page.locator('#studioTitle').fill('Custom video');await page.locator('#studioIdea').fill('Complete story');await page.locator('#projectPassword').fill('new-project-password');
+        await page.locator('#btnCreateProject').click();await expect(page.locator('#accessStatus')).toContainText('0.5–180');
+        await page.locator('#videoLengthMinutes').fill(minutes);
+      }else await expect(page.locator('#studioRatio')).toHaveValue('9:16');
+      await page.locator('#studioTitle').fill('New '+preset);await page.locator('#studioIdea').fill('Complete story');await page.locator('#projectPassword').fill('new-project-password');
+      await page.locator('#btnCreateProject').click();
+      await expect(page.locator('#accessStatus')).toContainText('Project created and unlocked.');
+      await expect(page.locator('#newProjectLength')).toBeHidden();
+      await expect(page.locator('#savedVideoLength')).toContainText(preset);
+      const saved=await page.evaluate(async()=>{const id=(document.getElementById('projectSelect') as HTMLSelectElement).value;return JSON.parse(await (globalThis as any).Companion.text('projects/'+id+'/project-state.json'));});
+      expect(saved.videoLength.targetSeconds).toBe(seconds);expect(saved.videoLength.preset).toBe(preset);
+      await page.locator('#projectSelect').selectOption(project.id);
+      await expect(page.locator('#studioTitle')).toHaveValue('Existing story');
+      await expect(page.locator('#newProjectLength')).toBeHidden();
+      await expect(page.locator('#savedVideoLength')).toBeEmpty();
+    }
+    const original=await project.readState();expect(original).not.toHaveProperty('videoLength');expect(original.audio).toEqual(project.state.audio);expect(original.video).toEqual(project.state.video);expect(project.errors).toEqual([]);
+  }finally{await project.cleanup();}
+});
+
+test('scene recovery saves settings in FastAPI and exposes the versioned master without changing media',async({page})=>{
+ const project=await studio(page,{pythonBackend:true});
+ try{
+  await page.getByRole('tab',{name:'Scene Recovery',exact:true}).click();
+  await page.getByRole('button',{name:'Load scene history',exact:true}).click();
+  await expect(page.getByLabel('Scene task',{exact:true})).toContainText('scene_001_shot_001 · done');
+  await page.getByLabel('Automatically repair format errors').check();
+  await page.getByLabel('Maximum Claude repair attempts per scene').fill('3');
+  await page.getByRole('button',{name:'Save repair settings',exact:true}).click();
+  await expect.poll(async()=>(await project.readState()).settings.promptRefinement).toEqual({autoEnabled:true,maxAttempts:3,continueIndependent:true});
+  await expect(page.getByRole('button',{name:'Queue Claude format repair',exact:true})).toBeDisabled();
+  await page.getByRole('tab',{name:'Prompt History',exact:true}).click();
+  await page.getByRole('button',{name:'Load prompt history',exact:true}).click();
+  await page.getByLabel('Generation template').selectOption('scene-prompt-refinement.md');
+  await expect(page.getByLabel('Versioned prompt content')).toContainText('FORMAT');
+  const state=await project.readState();expect(state.audio).toEqual(project.state.audio);expect(state.video).toEqual(project.state.video);expect(project.errors).toEqual([]);
+ }finally{await project.cleanup();}
+});

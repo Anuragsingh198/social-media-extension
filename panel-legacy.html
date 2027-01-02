@@ -148,6 +148,13 @@
       <div class="hint" id="accessStatus">Select an existing project to set its password, or create a new project.</div>
       <label for="studioIdea" style="margin-top:6px;">Story description</label>
       <textarea id="studioIdea" placeholder="Topic, language, tone, audience and desired length"></textarea>
+      <div id="newProjectLength">
+        <label for="videoLengthPreset">Video length (new project)</label>
+        <select id="videoLengthPreset"><option value="short">Short · 1 minute</option><option value="medium" selected>Mid-length · 5 minutes</option><option value="long">Long · 10–15 minutes</option><option value="custom">Custom minutes</option></select>
+        <div id="customVideoLength" hidden><label for="videoLengthMinutes">Custom length in minutes</label><input id="videoLengthMinutes" type="number" min="0.5" max="180" step="0.5" value="10"></div>
+        <p class="hint">Narration target; actual duration depends on the voice. Shorts default to 9:16. Length is saved when the project is created.</p>
+      </div>
+      <p id="savedVideoLength" class="hint"></p>
       <div class="grid2" style="margin-top:6px;">
         <div><label for="studioRatio">Aspect ratio</label><select id="studioRatio"><option>16:9</option><option>9:16</option><option>1:1</option></select></div>
         <div><label for="clipSeconds">Expected Flow clip length (seconds)</label><input type="number" id="clipSeconds" min="1" max="10" value="10"></div>
@@ -194,6 +201,7 @@
         <label for="recoveryImage">Existing Flow image for this item</label>
         <input type="file" id="recoveryImage" accept="image/png,image/jpeg,image/webp">
         <button id="btnImportImage">Import image for this item</button>
+        <label for="recoveryVideo">Existing Flow video for this item</label><input id="recoveryVideo" type="file" accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"><button id="btnImportVideo">Import video for this item</button>
         <label for="recoveryAudio">Existing ElevenLabs audio file</label>
         <input type="file" id="recoveryAudio" accept="audio/*,.mp3,.wav,.m4a,.ogg,.webm">
         <button id="btnImportAudio">Import for this chunk</button>

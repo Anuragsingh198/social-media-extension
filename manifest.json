@@ -21,7 +21,9 @@
     "https://chat.openai.com/*",
     "https://claude.ai/*",
     "https://elevenlabs.io/*",
-    "http://127.0.0.1/*"
+    "http://127.0.0.1/*",
+    "https://storage.googleapis.com/*",
+    "https://*.googleusercontent.com/*"
   ],
   "background": {
     "service_worker": "background.js"

@@ -30,6 +30,8 @@ if(typeof document!=='undefined') document.querySelectorAll('.toggle-password').
   button.addEventListener('click',()=>setPasswordVisible(button,$(button.dataset.for).type==='password'));
 });
 function showProjectActions(mode) {
+  $('newProjectLength').hidden=mode!=='new';
+  $('savedVideoLength').textContent='';
   $('projectPassword').autocomplete=mode==='locked'?'current-password':'new-password';
   $('projectPasswordLabel').textContent={
     new:'New project password',
@@ -44,6 +46,14 @@ function showProjectActions(mode) {
   $('btnCreateProject').hidden=mode!=='new';
   $('btnUnlockProject').hidden=mode!=='locked';
   $('btnProtectProject').hidden=mode!=='legacy';
+}
+$('videoLengthPreset').onchange=()=>{
+  $('customVideoLength').hidden=value('videoLengthPreset')!=='custom';
+  if(value('videoLengthPreset')==='short') $('studioRatio').value='9:16';
+};
+function showVideoLength(state) {
+  const length=state.videoLength;
+  $('savedVideoLength').textContent=length?'Saved video target: '+(length.minSeconds===length.maxSeconds?length.targetSeconds/60+' minutes':length.minSeconds/60+'–'+length.maxSeconds/60+' minutes')+' · '+length.preset+'.'+(state.timing?' Narration: '+state.timing.narrationSeconds.toFixed(2)+' seconds'+(state.timing.targetStatus==='outside-target'?' (outside selected target; established visual timing retained).':'.'):''):'';
 }
 const {clearFinalPreview,offerFinalPreview,clearVisualReview,appendVisualReview}=
   StudioMediaReview.create({$,Companion,getProject:()=>currentState?.id});
@@ -149,20 +159,23 @@ async function selectState() {
     $('studioTitle').value=currentState.title;
     $('studioIdea').value=currentState.topic;
     applyPrefs(currentState.settings);
+    showVideoLength(currentState);
   } else {
     const title=value('studioTitle'),topic=value('studioIdea');
     if(!title || !topic) throw new Error('Enter a title and story description.');
+    const videoLength=StudioPlans.videoLength(value('videoLengthPreset'),value('videoLengthMinutes'));
     const slug=title.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,42) || 'project';
     const id=slug+'-'+crypto.randomUUID().slice(0,8);
     const password=$('projectPassword').value;
     if(password.length<12) throw new Error('Enter a new project password of at least 12 characters.');
     const created=await Companion.post('/v1/access/create',{id,password});
     await Companion.setSession(id,created.session);$('projectPassword').value='';
-    currentState={version:1,id,title,topic,settings:preferences(),status:'new',logs:[],
+    currentState={version:1,id,title,topic,videoLength,settings:preferences(),status:'new',logs:[],
       operations:{story:'pending',scenes:'pending'},audio:{},video:{},created:new Date().toISOString()};
     await checkpoint('Created project.');
     $('projectSelect').add(new Option(id,id));$('projectSelect').value=id;
     hidePasswords();showProjectActions('unlocked');
+    showVideoLength(currentState);
   }
   await chrome.storage.local.set({lastCompanionProject:currentState.id});
   await chrome.storage.local.set({activeCompanionProject:{id:currentState.id,title:currentState.title}});
@@ -345,7 +358,7 @@ async function watchBackend() {
     if(result.active) $('mediaStatus').textContent=result.status+' · '+(result.stage?.kind || 'waiting')+
       (result.stage?.item?' · '+result.stage.item:'')+' · '+(result.message || 'Execution continues when this panel closes');
     else if(result.error) {
-      $('mediaStatus').textContent=result.error;
+      $('mediaStatus').textContent=state.status==='paused'?'Recovery checkpoint saved. Ready to resume. Previous run: '+result.error:result.error;
       if(state.status==='complete') offerFinalPreview(id);
     } else if(state.status==='complete') {
       $('mediaStatus').textContent='Complete · projects/'+id+'/output/final.mp4';
@@ -477,10 +490,10 @@ $('btnFindInterruptedVisual').onclick=async()=>{
     const id=value('projectSelect');if(!id) throw new Error('Select and unlock a project first.');
     const state=JSON.parse(await Companion.text(projectRoot(id)+'project-state.json'));
     const item=Object.keys(state.video || {}).filter(k=>/^scene_\d+_shot_\d+(?:_part_\d+)?$/.test(k) &&
-      state.video[k].status==='inflight').sort().find(Boolean);
+      ['inflight','blocked'].includes(state.video[k].status)).sort().find(Boolean);
     if(!item) {studioLog('No interrupted visual shots found.');return;}
     $('retryId').value=item;
-    studioLog('Next interrupted visual: '+item+'. Import its existing output or check Flow before resetting it.');
+    studioLog(state.video[item].status==='blocked'?'Flow blocked '+item+'. Review its provider notice and feedback options.':'Next interrupted visual: '+item+'. Import its existing output or check Flow before resetting it.');
   } catch(e){studioLog(e.message);}
 };
 $('btnImportImage').onclick=async()=>{
@@ -500,6 +513,27 @@ $('btnImportImage').onclick=async()=>{
     state.logs.push(new Date().toISOString()+' Imported image '+item+'.');
     await Companion.write(projectRoot(id)+'project-state.json',JSON.stringify(state,null,2),'application/json');
     $('recoveryImage').value='';studioLog('Recovered '+item+'. Resume the project.');
+  } catch(e){studioLog(e.message);}
+};
+$('btnImportVideo').onclick=async()=>{
+  try {
+    if(busy) throw new Error('Pause the workflow first.');
+    const id=value('projectSelect'),item=value('retryId'),file=$('recoveryVideo').files[0];
+    if(!id || !item || !file) throw new Error('Select a project, interrupted shot ID and video.');
+    const state=JSON.parse(await Companion.text(projectRoot(id)+'project-state.json')), entry=state.video?.[item];
+    if(!entry || entry.status!=='inflight' || entry.kind!=='video') throw new Error('Choose an interrupted video shot.');
+    const ext={'video/mp4':'mp4','video/webm':'webm','video/quicktime':'mov'}[file.type] || /\.(mp4|webm|mov)$/i.exec(file.name)?.[1]?.toLowerCase();
+    if(!ext || file.size<250 || file.size>256*1024*1024) throw new Error('Use an MP4, WebM or MOV video up to 256 MiB.');
+    if(!confirm('Confirm this is the correct Flow video for '+item+'.')) return;
+    const base=entry.base || item, rel='videos/'+base+'_import_'+Date.now()+'.'+ext;
+    if(await Companion.exists(projectRoot(id)+rel)) throw new Error('A file already exists for this attempt. Resume to recover it.');
+    await Companion.put(projectRoot(id)+rel,file);
+    const info=await Companion.post('/v1/probe',{project:id,file:rel});
+    if(!info.streams.includes('video') || !(info.duration>0)) throw new Error('The imported file is not a valid video.');
+    state.video[item]={...entry,status:'done',base,file:rel,kind:'video',duration:info.duration};state.render=null;state.status='paused';
+    state.logs.push(new Date().toISOString()+' Imported video '+item+'.');
+    await Companion.write(projectRoot(id)+'project-state.json',JSON.stringify(state,null,2),'application/json');
+    $('recoveryVideo').value='';studioLog('Recovered '+item+'. Resume the project.');
   } catch(e){studioLog(e.message);}
 };
 $('btnRetry').onclick=async()=>{
@@ -542,7 +576,7 @@ $('btnSaveSettings').onclick=async()=>{
       JSON.stringify([state.settings.voiceId,state.settings.voiceLabel,state.settings.voiceSettings]);
     if(voiceChanged && Object.keys(state.audio).length)
       throw new Error('Voice settings are locked after audio generation begins. Create a new project for a different voice.');
-    state.settings=settings;state.render=null;
+    state.settings={...state.settings,...settings};state.render=null;
     await Companion.write(projectRoot(id)+'project-state.json',JSON.stringify(state,null,2),'application/json');
     studioLog('Project settings saved.');
   } catch(e) {studioLog(e.message);}
@@ -603,7 +637,7 @@ $('projectSelect').onchange=async()=>{
     clearFinalPreview();
     clearVisualReview();
     $('projectPassword').value='';hidePasswords();
-    const id=value('projectSelect');if(!id){showProjectActions('new');$('accessStatus').textContent='Enter a title, story description and a new password, then click Create project.';await loadPrompts();return;}
+    const id=value('projectSelect');if(!id){showProjectActions('new');$('videoLengthPreset').onchange();$('accessStatus').textContent='Enter a title, story description and a new password, then click Create project.';await loadPrompts();return;}
     showProjectActions('loading');$('accessStatus').textContent='Checking selected project…';
     const access=await Companion.post('/v1/access/status',{id});
     if(value('projectSelect')!==id) return;
@@ -615,6 +649,7 @@ $('projectSelect').onchange=async()=>{
     if(value('projectSelect')!==id) return;
     const s=JSON.parse(await Companion.text(projectRoot(id)+'project-state.json'));
     $('studioTitle').value=s.title;$('studioIdea').value=s.topic;applyPrefs(s.settings);
+    showVideoLength(s);
     $('mediaStatus').textContent=s.status+' · '+id;
     publishWorkflow(s);
     if(await Companion.exists(projectRoot(id)+'output/final.mp4')) offerFinalPreview(id);

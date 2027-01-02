@@ -53,3 +53,9 @@ test('backend browser tasks return an immediate acceptance and complete through 
   h.emit({type:'studioTaskResult',taskId:'task-1',result:{ok:true,resultText:'saved'}},9);
   assert.deepEqual(await result,{ok:true,resultText:'saved'});
 });
+
+test('an outdated Flow page must refresh before a second content listener is injected',async()=>{
+  const h=browser();let injections=0;
+  h.chrome.scripting.executeScript=async spec=>{if(spec.func)return [{result:3}];injections++;};
+  await assert.rejects(h.adapter.prepareFlowVisual('video'),/Refresh the Flow tab/);assert.equal(injections,0);
+});

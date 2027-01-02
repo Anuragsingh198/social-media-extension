@@ -101,9 +101,11 @@ class StorageBrowser:
                 'created': state.get('created'), 'updated': state.get('updated')}),
             'files': rows, 'cloudError': cloud_error, 'metadataSource': 'MongoDB encrypted project context and immutable prompt versions' if context else 'Verified R2 checkpoint and MongoDB revision/asset references' if location == 'cloud' else 'Local checkpoint; cloud comparison when available'}
 
-    async def cloud_file(self, project, key, name):
+    async def cloud_file(self, project, key, name, revision=None):
         relative_file(name)
-        link, _, manifest = await self.manifest(project, key)
+        link, remote, manifest = await self.manifest(project, key)
+        if revision is not None and (type(revision) is not int or revision != remote['revision']):
+            raise ServiceError('The cloud revision changed. Reload project context before viewing this file.',409)
         entry = next((entry for entry in manifest['files'] if entry['path'] == name), None)
         if not entry:
             raise ServiceError('Cloud file not found.', 404)

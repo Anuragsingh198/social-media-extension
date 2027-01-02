@@ -23,9 +23,11 @@ globalThis.Companion = (() => {
     const {projectAccessSessions={},projectLeases={}}=await sessionData();
     // Each panel sends only its own lease. The worker uses the shared copy to save Flow outputs.
     const projectLease=isPanel?panelLeases.get(project):projectLeases[project];
-    const response=await fetch(base+route,{...fetchOptions,headers:{...options.headers,'X-Flow-Token':companionToken,
+    let response;
+    try {response=await fetch(base+route,{...fetchOptions,headers:{...options.headers,'X-Flow-Token':companionToken,
       ...(projectAccessSessions[project]?{'X-Project-Session':projectAccessSessions[project]}:{}),
-      ...(projectLease?{'X-Project-Lease':projectLease}:{})}});
+      ...(projectLease?{'X-Project-Lease':projectLease}:{})}});}
+    catch {throw new Error('Local companion could not be reached. Check that it is running, reconnect, and resume. Generated media staged in this profile is retained.');}
     if(response.headers.get('X-Flow-Studio-Protocol')!=='4')
       throw new Error('The running companion is outdated. Pause the project, restart the companion, then reconnect.');
     if(!response.ok) {
@@ -35,11 +37,12 @@ globalThis.Companion = (() => {
     }
     return response;
   }
+  const readBody=async(response,kind)=>{try{return await response[kind]();}catch{throw new Error('The local companion response ended before it could be read. Reconnect and resume to verify the saved task; do not reset or regenerate it automatically.');}};
   const json=async(route,options)=> {
-    const result=await (await request(route,options)).json();
+    const result=await readBody(await request(route,options),'json');
     if(result.cloudJob) {
       for(;;) {
-        const job=await (await request('/v1/cloud/jobs/'+encodeURIComponent(result.cloudJob),{project:result.cloudProject})).json();
+        const job=await readBody(await request('/v1/cloud/jobs/'+encodeURIComponent(result.cloudJob),{project:result.cloudProject}),'json');
         if(job.status==='complete') break;
         if(['failed','interrupted'].includes(job.status)) {
           const error=new Error(job.error || 'Cloud checkpoint could not be confirmed. Local files are retained.');
@@ -71,8 +74,8 @@ globalThis.Companion = (() => {
   return {request,json,post,put,exists,
     setSession:(id,token)=>setEntry('projectAccessSessions',id,token),
     setLease,
-    get:async relative=>(await request(file(relative))).blob(),
-    text:async relative=>(await request(file(relative))).text(),
+    get:async relative=>readBody(await request(file(relative)),'blob'),
+    text:async relative=>readBody(await request(file(relative)),'text'),
     write:async(relative,text,type='text/plain')=>put(relative,new Blob([text],{type})),
     list:async prefix=>json('/v1/list?prefix='+encodeURIComponent(prefix))};
 })();

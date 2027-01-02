@@ -123,7 +123,11 @@ export async function studio(page:Page,{locked=false,token=true,pendingAudio=fal
       'apps/extension/src/services/workflow-core.js','apps/extension/src/services/workflow-worker.js']) await worker.addScriptTag({url:'/'+file});
     await page.exposeBinding('wakeWorkflowTestWorker',()=>worker.evaluate(()=>{return (globalThis as unknown as {StudioWorkflowWorker:{wake:()=>Promise<{executor:string}>}}).StudioWorkflowWorker.wake();}));
     const previousCleanup=cleanup;
-    cleanup=async()=>{await worker.close();await previousCleanup();};
+    cleanup=async()=>{
+      // Stop panel polling before shutting down its disposable HTTP server.
+      // Otherwise late status requests race server teardown and fail unrelated tests.
+      await page.close();await worker.close();await previousCleanup();
+    };
   }
   await page.goto('/panel.html');
   await expect(page.getByRole('button',{name:'Connect',exact:true})).toBeEnabled();

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import pytest
 
 from fastapi.testclient import TestClient
 from story_studio.api import create_app
@@ -25,7 +26,9 @@ def test_inspection_and_cloud_download_do_not_change_project(tmp_path):
             audio = next(row for row in result['files'] if row['path']=='audio/chunk_001.wav')
             assert audio['sync']=='synced' and audio['tasks'][0]['id']=='chunk_001'
             assert audio['objectKeys'][0].startswith('projects/')
-            assert await browser.cloud_file('saved-project', key, audio['path']) == b'existing-audio-bytes'
+            assert await browser.cloud_file('saved-project', key, audio['path'],result['revision']) == b'existing-audio-bytes'
+            with pytest.raises(ServiceError,match='revision changed'):
+                await browser.cloud_file('saved-project',key,audio['path'],result['revision']+1)
             assert service.repository.checkpoint('saved-project') == original
             assert 'verifier' not in json.dumps(result) and 'password' not in json.dumps(result)
         finally:

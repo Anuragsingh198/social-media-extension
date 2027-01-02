@@ -157,9 +157,11 @@ class Media:
             "-c:a", "aac", "-b:a", "192k", "-t", audio_duration, "-movflags", "+faststart"]
         output = work / "final.mp4"
         await ff([*args, output])
-        await self.probe(output)
+        final_info = await self.probe(output)
+        if abs(final_info['duration']-audio_duration) > 0.2:
+            raise ServiceError('Rendered video duration does not match narration. Working files were retained for review.')
         narration.replace(directory / "output/narration.wav")
         output.replace(directory / "output/final.mp4")
         job["progress"] = 100
         shutil.rmtree(work)
-        return {"output": "output/final.mp4", "narration": "output/narration.wav", "duration": audio_duration, "subtitleMode": subtitle_mode}
+        return {"output": "output/final.mp4", "narration": "output/narration.wav", "duration": audio_duration, "finalDuration": final_info['duration'], "subtitleMode": subtitle_mode}

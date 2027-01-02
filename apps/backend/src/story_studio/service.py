@@ -71,10 +71,14 @@ class CompanionService:
     def write(self, project, lease, relative, data):
         # This synchronous atomic write has no await between lease validation and commit.
         self.access.check_write(project, lease)
-        if relative == f'projects/{project}/assets/prompt-registry.json':
+        if relative in (f'projects/{project}/assets/prompt-registry.json', f'projects/{project}/assets/scene-refinements.json'):
             raise ServiceError('Use prompt history controls to preserve immutable versions.', 409)
         if relative == f"projects/{project}/project-state.json":
             self.cloud.writable(project)
+            from .video_length import validate_creation_length
+            row = self.repository.row(project)
+            previous = json.loads(bytes(row['checkpoint'])) if row and row['checkpoint'] else None
+            validate_creation_length(previous, json.loads(data))
             self.context.before_checkpoint(project, data)
             return self.repository.save_checkpoint(project, data)
         is_prompt = bool(project and relative.startswith('projects/'+project+'/prompts/') and relative.endswith('.md'))
@@ -166,6 +170,14 @@ class CompanionService:
     async def render(self, project, spec, job):
         try:
             result = await self.media.render(project, spec, job)
+            if isinstance(result.get('duration'), (int, float)):
+                try:
+                    state = json.loads(self.repository.checkpoint(project))
+                except FileNotFoundError:
+                    state = {}  # Retain the standalone rendering API contract.
+                timing = {'version': 1, 'target': state.get('videoLength'), 'narrationSeconds': result['duration'],
+                    'finalSeconds': result.get('finalDuration', result['duration']), 'fps': 30, 'authority': 'measured-audio'}
+                atomic(self.files.safe_file(f'projects/{project}/assets/final-timing.json'), json.dumps(timing))
             atomic(self.files.safe_file(f"projects/{project}/assets/render-receipt.json"), json.dumps({"job": job["id"], "result": result}))
             job.update(status="complete", result=result)
         except Exception as error:

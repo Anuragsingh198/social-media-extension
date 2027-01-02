@@ -2,6 +2,45 @@
 globalThis.StudioPlans = (() => {
   const normalizeText=s=>String(s).replace(/[“”]/g,'"').replace(/[‘’]/g,"'").replace(/\s+/g,' ').trim();
   const validName=s=>typeof s==='string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(s);
+function videoLength(preset,minutes) {
+  const ranges={short:[60,60,60],medium:[300,300,300],long:[600,900,750]};
+  let range=Object.hasOwn(ranges,preset)?ranges[preset]:null;
+  if(preset==='custom') {
+    const value=Number(minutes);
+    if(!Number.isFinite(value) || value<0.5 || value>180) throw new Error('Custom video length must be 0.5–180 minutes.');
+    const seconds=Math.round(value*60);range=[seconds,seconds,seconds];
+  }
+  if(!range) throw new Error('Choose a video length.');
+  return {version:1,preset,minSeconds:range[0],maxSeconds:range[1],targetSeconds:range[2]};
+}
+function videoLengthInstructions(length) {
+  if(!length) return '';
+  const expected=videoLength(length.preset,length.targetSeconds/60);
+  if(['version','minSeconds','maxSeconds','targetSeconds'].some(key=>expected[key]!==length[key])) throw new Error('Invalid saved video length.');
+  const range=length.minSeconds===length.maxSeconds?`${length.targetSeconds/60} minutes`:`${length.minSeconds/60}–${length.maxSeconds/60} minutes (aim for ${length.targetSeconds/60} minutes)`;
+  const words=Math.round(length.targetSeconds/60*130);
+  return `Project video length: ${range}${length.preset==='short'?' · Short':''}. This saved project target takes precedence over conflicting length requests in the story description or template.\nWrite a complete story paced for that narration length, including its opening and conclusion. Use approximately ${words} spoken words as a starting estimate at 130 words per minute; adapt naturally to the requested language and speaking pace. ${length.preset==='short'?'Keep the premise focused, the opening immediate and the ending concise.':''}\nThe target is approximate; the selected voice determines actual audio duration. Do not add timestamps, silence, filler, or production instructions to the narration. Preserve the entire story when planning scenes; actual generated audio timing remains authoritative.`;
+}
+function timingReport(timeline,segments,target) {
+  if(!Number.isFinite(timeline.duration)||timeline.duration<=0)throw new Error('Invalid narration timeline duration.');
+  let end=0;
+  for(const scene of timeline.scenes){
+    if(!Number.isFinite(scene.start)||!Number.isFinite(scene.end)||scene.end<=scene.start||Math.abs(scene.start-end)>0.001)throw new Error('Narration scene timing contains a gap or overlap.');
+    end=scene.end;
+  }
+  if(Math.abs(end-timeline.duration)>0.001)throw new Error('Scene timing does not cover the complete narration.');
+  let visuals=null;
+  if(segments){
+    if(segments.some(s=>!Number.isFinite(s.duration)||s.duration<=0))throw new Error('Invalid visual timing.');
+    visuals=segments.reduce((sum,s)=>sum+s.duration,0);
+    if(Math.abs(visuals-timeline.duration)>1/30+0.001)throw new Error('Visual timing does not match the narration. Review the saved visual plan before rendering.');
+  }
+  if(target)videoLengthInstructions(target);
+  return {version:1,fps:30,target:target||null,narrationSeconds:timeline.duration,visualSeconds:visuals,
+    expectedFinalSeconds:timeline.duration,deltaSeconds:target?timeline.duration-target.targetSeconds:null,
+    targetStatus:!target?'unspecified':timeline.duration>=target.minSeconds-0.5&&timeline.duration<=target.maxSeconds+0.5?'within-target':'outside-target',
+    authority:'measured-audio',chunks:timeline.chunks||[],scenes:timeline.scenes.map(s=>({id:s.id,chunkId:s.chunkId,start:s.start,end:s.end,startFrame:Math.round(s.start*30),endFrame:Math.round(s.end*30)}))};
+}
 function validatePlan(plan,story) {
   if(!plan || !Array.isArray(plan.chunks) || !plan.chunks.length) throw new Error('Scene plan has no chunks.');
   const ids=new Set(), check=id=>{if(!validName(id) || ids.has(id)) throw new Error('Invalid or duplicate ID: '+id);ids.add(id);};
@@ -49,6 +88,6 @@ function normalizeStoryMarkdown(raw,title) {
   }
   return story+'\n';
 }
-  return {validatePlan,sceneMarkdown,parseSceneMarkdown,normalizeStoryMarkdown};
+  return {validatePlan,sceneMarkdown,parseSceneMarkdown,normalizeStoryMarkdown,videoLength,videoLengthInstructions,timingReport};
 })();
 if(typeof module!=='undefined') module.exports=globalThis.StudioPlans;

@@ -221,3 +221,23 @@ def test_flow_provenance_uses_saved_planner_not_a_later_template_edit(tmp_path):
         finally:
             await service.close()
     asyncio.run(scenario())
+
+
+def test_blocked_flow_tasks_and_existing_media_survive_cloud_restore(tmp_path):
+    async def scenario():
+        app, _, _ = remote()
+        a, b = await device(tmp_path/'a',app), await device(tmp_path/'b',app)
+        try:
+            key, state, originals=await populate(a)
+            blocked={'status':'blocked','kind':'video','base':'scene_002_shot_001_r3','errorCode':'FLOW_CONTENT_BLOCKED','error':'Flow blocked this generation. Review its provider notice.'}
+            state['video']['scene_002_shot_001']=blocked
+            a.repository.save_checkpoint('saved-project',json.dumps(state).encode())
+            cloud=(await a.cloud.link('saved-project',key))['cloudId']
+            await b.cloud.restore(cloud,PASSWORD)
+            restored=json.loads(b.repository.checkpoint('saved-project'))
+            assert restored['video']['scene_002_shot_001']==blocked
+            assert restored['audio']==state['audio']
+            assert b.files.safe_file('projects/saved-project/images/scene_001.png').read_bytes()==originals['images/scene_001.png']
+        finally:
+            await a.close();await b.close()
+    asyncio.run(scenario())

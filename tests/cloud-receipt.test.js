@@ -34,3 +34,10 @@ test('cloud controls carry the selected project unlock session',async()=>{
   await context.Companion.post('/v1/cloud/link',{id:'project-1'});
   assert.equal(authorization,'unlocked-project-session');
 });
+
+test('an interrupted companion response is identified without resubmitting the request',async()=>{
+  let calls=0;
+  const context=vm.createContext({URL,Blob,chrome:{storage:{local:{get:async()=>({companionToken:'local-token'})},session:{get:async()=>({})}}},fetch:async()=>{calls++;return {ok:true,headers:{get:()=> '4'},json:async()=>{throw new TypeError('Failed to fetch');}};}});
+  vm.runInContext(fs.readFileSync('companion-client.js','utf8'),context);
+  await assert.rejects(context.Companion.post('/v1/workflow/status',{project:'project-1'}),/companion response ended/);assert.equal(calls,1);
+});

@@ -115,3 +115,55 @@ test('guide and storage tabs preserve the mounted production form and preview fi
   await expect(page.locator('#studioIdea')).toHaveValue('Keep this draft while reading help');
   expect(h.writes).toEqual([]);expect(h.errors).toEqual([]);
 });
+
+test('cloud project context shows saved sections and scripts without changing the production draft',async({page})=>{
+ const h=await studio(page);
+ await page.locator('#studioIdea').fill('Preserve my unsaved description');
+ const headers={'Access-Control-Allow-Origin':'*','Access-Control-Expose-Headers':'X-Flow-Studio-Protocol','X-Flow-Studio-Protocol':'4'};
+ const metadata={state:{...h.state,topic:'Saved cloud story description'},documents:{scenePlan:{style:'Warm',characters:[{name:'Meera'}],chunks:[{id:'chunk_001'}]},'assets/scene-refinements.json':{tasks:{}}},prompts:{prompts:{'story-generation.md':{active:'version-1',versions:[{id:'version-1',content:'Stored story master'}]}}}};
+ await page.route('**/v1/storage/inspect',async route=>{expect(route.request().postDataJSON()).toEqual({project:h.id,location:'cloud'});await route.fulfill({headers,json:{project:h.id,revision:7,metadataSource:'MongoDB encrypted project context and immutable prompt versions',metadata,files:[{path:'story.md',bytes:20,tasks:[],sync:'synced'},{path:'scenes.md',bytes:20,tasks:[],sync:'synced'}]}});});
+ await page.route('**/v1/storage/cloud-file',async route=>{const body=route.request().postDataJSON();expect(body.project).toBe(h.id);expect(body.revision).toBe(7);await route.fulfill({headers,body:body.path==='story.md'?'# Saved cloud story\nNarration from the cloud.':'# Stored scenes\nScene 1.'});});
+ await page.getByRole('tab',{name:'Project Context',exact:true}).click();
+ await page.getByRole('button',{name:'Load cloud context',exact:true}).click();
+ await expect(page.getByRole('status').filter({hasText:'Loaded cloud revision 7'})).toBeVisible();
+ await expect(page.getByText('Saved cloud story description',{exact:true})).toBeVisible();
+ await page.getByLabel('Context section').selectOption('Story and scenes');
+ await page.getByRole('button',{name:'View stored story.md',exact:true}).click();
+ await expect(page.getByRole('article')).toContainText('Narration from the cloud.');
+ await page.getByLabel('Context section').selectOption('Master prompts');
+ await expect(page.locator('pre')).toContainText('Stored story master');
+ await page.getByLabel('Context section').selectOption('Workflow');
+ await expect(page.getByText('audio/chunk_001.wav',{exact:true})).toBeVisible();
+ await page.getByLabel('Context section').selectOption('Full context');
+ const download=page.waitForEvent('download');await page.getByRole('button',{name:'Download context JSON',exact:true}).click();
+ expect((await download).suggestedFilename()).toBe(h.id+'-cloud-context.json');
+ await page.getByRole('tab',{name:'Studio',exact:true}).click();
+ await expect(page.locator('#studioIdea')).toHaveValue('Preserve my unsaved description');
+ expect(h.writes).toEqual([]);expect(h.errors).toEqual([]);
+});
+
+test('Project Context edits future settings and prompts, and previews images and clips',async({page})=>{
+ const h=await studio(page),headers={'Access-Control-Allow-Origin':'*','Access-Control-Expose-Headers':'X-Flow-Studio-Protocol','X-Flow-Studio-Protocol':'4'};
+ const saved=structuredClone(h.state),registry:any={prompts:{'story-generation.md':{active:'v1',versions:[{id:'v1',version:1,content:'Story {{topic}}',created:'2027-01-02',source:'default'}]}},bindings:{}};
+ let revision=7,expected='settings-v1',changes:any;
+ await page.route('**/v1/health',route=>route.fulfill({headers,json:{ok:true,ffmpeg:true,promptVersions:true}}));
+ await page.route('**/v1/storage/inspect',route=>route.fulfill({headers,json:{project:h.id,revision,metadataSource:'MongoDB',metadata:{state:saved,prompts:registry},files:[{path:'images/scene_001.png',type:'image/png',bytes:70,tasks:[]},{path:'videos/scene_002.mp4',type:'video/mp4',bytes:100,tasks:[]}]}}));
+ await page.route('**/v1/settings/load',route=>route.fulfill({headers,json:{settings:saved.settings,expected,locks:{voiceId:'Narration already saved.',ratio:'Visuals already planned.'}}}));
+ await page.route('**/v1/settings/save',async route=>{const request=route.request().postDataJSON();expect(request.expected).toBe(expected);expect(request.cloudRequired).toBe(true);changes=request.changes;expect(changes).toEqual({retryChecks:3});saved.settings.retryChecks=3;expected='settings-v2';revision++;await route.fulfill({headers,json:{settings:saved.settings,expected,locks:{voiceId:'Narration already saved.',ratio:'Visuals already planned.'}}});});
+ await page.route('**/v1/prompts/list',route=>route.fulfill({headers,json:{source:'mongodb',revision,registry}}));
+ await page.route('**/v1/prompts/edit',async route=>{const request=route.request().postDataJSON();expect(request.expected).toBe('v1');expect(request.cloudRequired).toBe(true);const version={id:'v2',version:2,content:request.content,created:'2027-01-03',source:'edit'};registry.prompts['story-generation.md'].active='v2';registry.prompts['story-generation.md'].versions.push(version);revision++;await route.fulfill({headers,json:{result:version}});});
+ await page.route('**/v1/storage/cloud-file',async route=>{const body=route.request().postDataJSON();expect(body.revision).toBe(revision);await route.fulfill({headers,body:body.path.endsWith('.png')?Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=','base64'):Buffer.from('test-video-preview')});});
+ await page.getByRole('tab',{name:'Project Context',exact:true}).click();await page.getByRole('button',{name:'Load cloud context',exact:true}).click();
+ await page.getByLabel('Context section').selectOption('Settings');await page.getByRole('button',{name:'Load settings editor',exact:true}).click();
+ await expect(page.getByLabel('ElevenLabs voice ID',{exact:true})).toBeDisabled();await expect(page.getByRole('region',{name:'Edit project settings'}).getByLabel('Aspect ratio',{exact:true})).toBeDisabled();
+ await page.getByLabel('Connection retries',{exact:true}).fill('3');await page.getByRole('button',{name:'Save settings to cloud',exact:true}).click();
+ await expect(page.getByRole('status').filter({hasText:'Settings saved and cloud synchronization confirmed'})).toBeVisible();expect(changes).toEqual({retryChecks:3});
+ await page.getByLabel('Context section').selectOption('Master prompts');await page.getByRole('button',{name:'Load prompt history',exact:true}).click();
+ await page.getByLabel('Versioned prompt content').fill('Future story template {{topic}}');await page.getByRole('button',{name:'Save as new version',exact:true}).click();
+ await expect(page.getByRole('status').filter({hasText:'Prompt version saved.'})).toBeVisible();
+ await page.getByLabel('Context section').selectOption('Assets');await page.getByRole('button',{name:'Preview scene_001.png',exact:true}).click();
+ await expect(page.getByRole('img',{name:'images/scene_001.png',exact:true})).toBeVisible();
+ await page.screenshot({path:test.info().outputPath('cloud-media-preview.png'),fullPage:true});
+ await page.getByRole('button',{name:'Preview scene_002.mp4',exact:true}).click();await expect(page.getByRole('region',{name:'Media gallery'}).locator('video[controls]')).toBeVisible();await expect(page.getByRole('region',{name:'Media gallery'}).locator('video[controls]')).toHaveAttribute('src',/^blob:/);
+ expect(saved.audio).toEqual(h.state.audio);expect(saved.video).toEqual(h.state.video);expect(h.writes).toEqual([]);expect(h.errors).toEqual([]);
+});

@@ -1,4 +1,28 @@
-importScripts('visual-recovery-store.js','companion-client.js','download-matching.js');
+importScripts('visual-recovery-store.js','companion-client.js','download-matching.js','flow-download.js','flow-native-download.js');
+const nativeVisualDownloads=FlowNativeDownloads.create({downloads:chrome.downloads,store:VisualRecoveryStore,companion:Companion});
+const flowDownloads=FlowDownloads.create({store:VisualRecoveryStore,companion:Companion,pageRecover:recoverFlowPage,nativeRecover:async item=>{
+  const result=await nativeVisualDownloads.collect(item);if(result.pending)throw new Error('The existing Flow download is still pending. Check Chrome Downloads and resume after it completes.');return result.localPath;
+}});
+async function recoverFlowPage(item,asset) {
+  if(asset.editPath && !FlowDownloads.validEditPath(asset.editPath))throw new Error('The saved Flow editor identity is invalid. Open the correct clip for review.');
+  const tabs=(await chrome.tabs.query({})).filter(tab=>{try{const url=new URL(tab.url || '');return url.protocol==='https:'&&['labs.google','flow.google','flow.google.com'].includes(url.hostname);}catch{return false;}});
+  const exact=asset.editPath?tabs.filter(tab=>new URL(tab.url).pathname===asset.editPath):[];
+  const tab=exact.find(tab=>tab.active) || exact[0] || tabs.find(tab=>tab.id===asset.tabId) || (tabs.length===1?tabs[0]:null);
+  if(!tab)throw new Error('Open the matching generated clip in its Flow profile, then resume the download.');
+  if(asset.editPath && new URL(tab.url).pathname!==asset.editPath){
+    await chrome.tabs.update(tab.id,{url:new URL(asset.editPath,new URL(tab.url).origin).href,active:true});
+    let ready=false;
+    for(let n=0;n<60;n++){const current=await chrome.tabs.get(tab.id);if(current.status==='complete'&&new URL(current.url).pathname===asset.editPath){ready=true;break;}await new Promise(resolve=>setTimeout(resolve,500));}
+    if(!ready)throw new Error('The saved Flow clip did not finish opening. Resume after it loads.');
+  }
+  const installed=await chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>window.__storyStudioFlowVersion || 0});
+  if(installed?.[0]?.result && installed[0].result!==7)throw new Error('Refresh the Flow tab after reloading the extension, then resume the existing download.');
+  await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});
+  const result=await chrome.tabs.sendMessage(tab.id,{type:'flowRecoverDownload',workflowCommand:item.workflowCommand || null,
+    item:{...item,url:asset.remoteUrl || tab.url,prompt:asset.prompt,editPath:asset.editPath}});
+  if(!result?.ok){const error=new Error(result?.error || 'The matching Flow editor could not be read. Refresh it and resume.');error.code=result?.errorCode;throw error;}
+  return result.localPath;
+}
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
 // The side panel can be throttled while a generation tab is active.
 // Alarms wake the service worker independently of the panel's timers.
@@ -124,7 +148,7 @@ function handleStudioMessageInner(msg, sender, sendResponse) {
       try {
         const {activeCompanionProject}=await chrome.storage.local.get('activeCompanionProject');
         const id=msg.projectId || activeCompanionProject?.id;
-        if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(id || '') || !['story','scenes','visuals'].includes(msg.task)) throw new Error('No active project.');
+        if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(id || '') || !(['story','scenes','visuals'].includes(msg.task) || /^refinement_[a-f0-9]{32}$/.test(msg.task || ''))) throw new Error('No active project.');
         await Companion.write('projects/'+id+'/assets/'+msg.task+'-response.txt',msg.text);
         sendResponse({ok:true});
       } catch(e) {sendResponse({ok:false,error:e.message});}
@@ -136,16 +160,21 @@ function handleStudioMessageInner(msg, sender, sendResponse) {
       try {
         if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(msg.projectId || '') ||
           !/^(images|videos)\/[a-zA-Z0-9_-]+$/.test(msg.outputPath || '')) throw new Error('Invalid recovery target.');
-        const project='recovery:'+msg.projectId;
-        const assets=await VisualRecoveryStore.list(project);
-        const asset=assets.find(a=>a.index===msg.outputPath && a.kind===msg.kind);
-        if(!asset) return sendResponse({ok:true,recovered:false});
-        await Companion.put(asset.localPath,asset.blob);
-        await VisualRecoveryStore.remove(project,asset.kind,asset.index);
-        sendResponse({ok:true,recovered:true,localPath:asset.localPath});
-      } catch(e) {sendResponse({ok:false,error:e.message});}
+        const localPath=await flowDownloads.recover(msg);
+        sendResponse({ok:true,recovered:Boolean(localPath),...(localPath?{localPath}:{})});
+      } catch(e) {sendResponse({ok:false,error:e.message,errorCode:e.code});}
     })();
     return true;
+  }
+  if(['rememberFlowOutput','downloadFlowOutput','beginFlowDownload','collectFlowDownload'].includes(msg.type) && sender.tab) {
+    (async()=>{try{
+      const origin=new URL(sender.tab.url || '');
+      if(origin.protocol!=='https:' || !['labs.google','flow.google','flow.google.com'].includes(origin.hostname)) throw new Error('Invalid Flow sender.');
+      if(msg.type==='rememberFlowOutput'){await flowDownloads.remember({...msg,tabId:sender.tab.id});sendResponse({ok:true});}
+      else if(msg.type==='beginFlowDownload')sendResponse({ok:true,...await nativeVisualDownloads.begin(msg)});
+      else if(msg.type==='collectFlowDownload')sendResponse({ok:true,...await nativeVisualDownloads.collect(msg)});
+      else {const localPath=await flowDownloads.download(msg);sendResponse({ok:true,localPath});}
+    }catch(e){sendResponse({ok:false,error:e.message});}})();return true;
   }
   if(msg.type==='storeAsset' && sender.tab) {
     (async()=>{
@@ -158,13 +187,8 @@ function handleStudioMessageInner(msg, sender, sendResponse) {
           !msg.outputPath.startsWith(msg.kind==='image'?'images/':'videos/') ||
           typeof msg.url!=='string' || !msg.url.startsWith('data:')) throw new Error('Invalid Story Studio visual.');
         const blob=await (await fetch(msg.url)).blob();
-        const ext=msg.kind==='image'?(blob.type.includes('jpeg')?'jpg':blob.type.includes('webp')?'webp':'png'):
-          (blob.type.includes('webm')?'webm':blob.type.includes('quicktime')?'mov':'mp4');
-        const localPath='projects/'+msg.projectId+'/'+msg.outputPath+'.'+ext;
-        // Preserve the output locally until the companion confirms the upload.
-        await VisualRecoveryStore.put({project:'recovery:'+msg.projectId,kind:msg.kind,index:msg.outputPath,localPath,blob}).catch(()=>{});
-        await Companion.put(localPath,blob);
-        await VisualRecoveryStore.remove('recovery:'+msg.projectId,msg.kind,msg.outputPath).catch(()=>{});
+        await flowDownloads.stage(msg,blob);
+        const localPath=await flowDownloads.upload(msg);
         sendResponse({ok:true,localPath});
       } catch(e) {sendResponse({ok:false,error:e.message});}
     })();
@@ -178,7 +202,7 @@ function handleStudioMessageInner(msg, sender, sendResponse) {
 // Content callbacks are fenced to the command that launched them. Late callbacks
 // from a previous profile/run cannot borrow a replacement run's lease.
 function handleStudioMessage(msg,sender,sendResponse) {
-  const writes=new Set(['storeAsset','storeTextResponse','saveAudioVersionMarker','audioEditorDiagnostic','collectAudioDownload','trustedClick','trustedType']);
+  const writes=new Set(['beginFlowDownload','collectFlowDownload','downloadFlowOutput','storeAsset','storeTextResponse','saveAudioVersionMarker','audioEditorDiagnostic','collectAudioDownload','trustedClick','trustedType']);
   if(sender.tab && writes.has(msg.type) && msg.projectId) {
     (async()=>{
       try {

@@ -5,7 +5,7 @@ import re
 
 from .cloud.contracts import canonical, sha
 from .repository import stamp
-from .storage import ServiceError, read_json
+from .storage import ServiceError, read_json, REPOSITORY
 
 REGISTRY = 'assets/prompt-registry.json'
 UNSET = object()
@@ -59,11 +59,13 @@ class ProjectContext:
             if not path.is_symlink():
                 self.valid_name(path.name)
                 values[path.name] = path.read_text(encoding='utf-8')
+        values.setdefault('scene-prompt-refinement.md',(REPOSITORY/'companion/defaults/scene-prompt-refinement.md').read_text(encoding='utf-8'))
         return values
 
     def import_prompts(self, project, persist=True):
         registry = self.read_registry(project)
         registry.setdefault('defaults', self.defaults())
+        registry['defaults'].setdefault('scene-prompt-refinement.md',self.defaults()['scene-prompt-refinement.md'])
         directory = self.path(project, 'prompts/placeholder.md').parent
         for path in sorted(directory.glob('*.md')):
             if not path.is_symlink() and not registry['prompts'].get(path.name, {}).get('archived'):
@@ -103,7 +105,7 @@ class ProjectContext:
     def archive(self, project, name):
         registry = self.import_prompts(project)
         self.valid_name(name)
-        if name in set(CORE.values()):
+        if name in set(CORE.values()) | {'scene-prompt-refinement.md'}:
             raise ServiceError('Generation prompts cannot be deleted. Restore a version or default instead.', 409)
         if name not in registry['prompts']:
             raise ServiceError('Prompt not found.', 404)
@@ -143,6 +145,8 @@ class ProjectContext:
             registry['bindings'][identity] = {'task': task, 'attempt': attempt, 'recorded': stamp(),
                 'prompts': {name: registry['prompts'][name]['active'] for name in names if name in registry['prompts']},
                 'settings': copy.deepcopy(state.get('settings', {})), 'evidence': 'checkpoint-before-generation'}
+            if state.get('videoLength'):
+                registry['bindings'][identity]['videoLength'] = copy.deepcopy(state['videoLength'])
             if kind == 'visual':
                 # Flow consumes a saved generated shot, rather than the current Claude template.
                 # Follow that shot's planner provenance, which may predate prompt edits.
@@ -150,6 +154,7 @@ class ProjectContext:
                     if path.is_symlink():
                         continue
                     clips = read_json(path, [])
+                    if isinstance(clips,dict):clips=clips.get('clips',[])
                     clip = next((entry for entry in clips if isinstance(entry, dict) and entry.get('id') == task), None) if isinstance(clips, list) else None
                     if not clip:
                         continue
@@ -158,7 +163,8 @@ class ProjectContext:
                     if planners:
                         registry['bindings'][identity]['prompts'] = copy.deepcopy(max(planners, key=lambda entry:entry['recorded'])['prompts'])
                     registry['bindings'][identity]['generatedPrompt'] = {'path': 'assets/'+path.name,
-                        'clip': task, 'sha256': sha(clip.get('prompt', '').encode())}
+                        'clip': task, 'sha256': sha((state['video'][task].get('promptOverride') or state['video'][task].get('prompt') or clip.get('prompt', '')).encode()),
+                        'repairVersion':state['video'][task].get('promptVersion')}
                     break
         self.save_registry(project, registry)
 
@@ -168,7 +174,7 @@ class ProjectContext:
         if persist:
             # Freeze inherited generation templates before publishing a cloud revision.
             # Never replace an existing project customization.
-            for name in CORE.values():
+            for name in [*CORE.values(),'scene-prompt-refinement.md']:
                 if name in registry['prompts'] and not self.path(project, 'prompts/'+name).exists():
                     raw = self.active_version(registry, name)['content'].encode()
                     self.files.write('projects/'+project+'/prompts/'+name, raw)

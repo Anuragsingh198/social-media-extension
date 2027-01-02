@@ -59,7 +59,8 @@ const {validatePlan,sceneMarkdown,parseSceneMarkdown,normalizeStoryMarkdown}=Stu
 async function generateStory() {
   await operation('story',async()=>{
     const template=await Companion.text(pathFor('prompts/story-generation.md'));
-    const raw=await writer(fill(template,{title:getState().title,topic:getState().topic}),'story');
+    const length=StudioPlans.videoLengthInstructions(getState().videoLength);
+    const raw=await writer(fill(template,{title:getState().title,topic:getState().topic})+(length?'\n\n'+length:''),'story');
     const story=normalizeStoryMarkdown(raw,getState().title);
     await Companion.write(pathFor('story.md'),story,'text/markdown');
     if(await Companion.text(pathFor('story.md'))!==story) throw new Error('Story verification failed.');
@@ -71,6 +72,8 @@ async function generatePlan() {
     const story=await Companion.text(pathFor('story.md'));
     const template=await Companion.text(pathFor('prompts/scene-generation.md'));
     let prompt=fill(template,{title:getState().title,story});
+    const length=StudioPlans.videoLengthInstructions(getState().videoLength);
+    if(length) prompt+='\n\n'+length+'\nThis is the scene-planning stage: partition the supplied narration verbatim without rewriting it.';
     prompt=withImageInstructions(prompt);
     if(['video','mixed'].includes(getState().settings.visualMode)) prompt=withVideoInstructions(prompt);
     if(getState().settings.reuseCharacters) {
@@ -95,17 +98,47 @@ function assetBase(id) {
   const attempt=getState().attempts?.[id] || 1;
   return attempt===1?id:id+'_r'+attempt;
 }
+async function repairScenePrompt(id) {
+  const state=getState();
+  const started=await Companion.post('/v1/refinement/prepare',{project:state.id,item:id});
+  let draft=started.ready;
+  if(!draft){
+    await checkpoint('Claude format repair reserved for '+id+'.');
+    const task='refinement_'+started.operation;
+    const raw=await writer(started.prompt,task);
+    await Companion.write(pathFor('assets/'+task+'-response.txt'),raw);
+    draft=await Companion.post('/v1/refinement/finish',{project:state.id,item:id,operation:started.operation,response:asJson(raw)});
+  }
+  if(!draft?.prompt)throw new Error(draft?.explanation || 'Claude requested manual review of this scene.');
+  const applied=await Companion.post('/v1/refinement/apply',{project:state.id,item:id,version:draft.id});
+  state.video[id]=applied.entry;state.attempts=state.attempts || {};state.attempts[id]=applied.attempt;state.render=null;
+  await boundary();
+  await checkpoint('Applied scene format repair '+draft.id.slice(0,8)+' for '+id+'.');
+  return draft.prompt;
+}
 const {ensureAudio,ensureVisual}=StudioAssets.create({
   Companion,chrome,getState:()=>getState(),getHealth:()=>getHealth(),getControl:()=>getControl(),boundary,checkpoint,
   siteTab:(...args)=>siteTab(...args),browserTask:(...args)=>browserTask(...args),
-  prepareFlowVisual:(...args)=>prepareFlowVisual(...args),generateVisual:(...args)=>browserAutomation.generateVisual(...args),assetBase,paidPost
+  prepareFlowVisual:(...args)=>prepareFlowVisual(...args),generateVisual:(...args)=>browserAutomation.generateVisual(...args),assetBase,paidPost,refinePrompt:repairScenePrompt
 });
 async function timeline(plan) {
+  const state=getState();
+  const fitMatches=state.narrationFit?.chunks?.length===plan.chunks.length && state.narrationFit.chunks.every(chunk=>state.audio[chunk.id]?.file===chunk.file && state.audio[chunk.id]?.duration===chunk.duration);
+  if(state.videoLength && !Object.keys(state.video || {}).length && !fitMatches && getHealth()?.narrationTiming){
+    const fitted=await Companion.post('/v1/fit-narration',{project:state.id,sources:plan.chunks.map(chunk=>({id:chunk.id,file:state.audio[chunk.id]?.file}))});
+    if(!fitted.unchanged){
+      for(const chunk of fitted.chunks)state.audio[chunk.id]={...state.audio[chunk.id],file:chunk.file,base:chunk.base,duration:chunk.duration,
+        sourceFile:chunk.sourceFile,sourceBase:chunk.sourceBase,sourceDuration:chunk.sourceDuration};
+      state.narrationFit={...fitted};
+      await checkpoint('Narration fitted to '+fitted.duration.toFixed(2)+' seconds; original audio retained.');
+    }
+  }
   let cursor=0;
-  const scenes=[], audio=[];
+  const scenes=[], audio=[],chunks=[];
   for(const chunk of plan.chunks) {
     const a=getState().audio[chunk.id];
     if(!a || a.status!=='done') throw new Error('Missing audio '+chunk.id);
+    if(!Number.isFinite(a.duration)||a.duration<=0)throw new Error('Invalid saved audio duration for '+chunk.id);
     audio.push(a.file);
     let alignment=null;
     const alignmentFile=pathFor('subtitles/'+(a.base || chunk.id)+'-alignment.json');
@@ -118,11 +151,15 @@ async function timeline(plan) {
       const scene=chunk.scenes[i], start=cursor+boundaries[i], end=cursor+boundaries[i+1];
       scenes.push({...scene,chunkId:chunk.id,start,end,duration:end-start});
     }
+    chunks.push({id:chunk.id,file:a.file,start:cursor,end:cursor+a.duration,duration:a.duration,alignment:alignment?'measured':'estimated'});
     cursor+=a.duration;
   }
   const rows=scenes.map(s=>({start:s.start,end:s.end,text:s.narration}));
   await Companion.write(pathFor('subtitles/narration.srt'),StudioTiming.srt(rows),'application/x-subrip');
-  await Companion.write(pathFor('assets/timeline.json'),JSON.stringify({duration:cursor,scenes},null,2),'application/json');
+  const timing=StudioPlans.timingReport({duration:cursor,scenes,chunks},null,getState().videoLength);
+  await Companion.write(pathFor('assets/timeline.json'),JSON.stringify({duration:cursor,scenes,chunks},null,2),'application/json');
+  await Companion.write(pathFor('assets/timing-report.json'),JSON.stringify(timing,null,2),'application/json');
+  if(getState().videoLength){getState().timing=timing;await checkpoint('Narration measured: '+cursor.toFixed(2)+' seconds. '+(timing.targetStatus==='outside-target'?'This differs from the selected target; saved audio is retained.':'Timing target verified.'));}
   return {scenes,audio,duration:cursor};
 }
 async function recoverBrowserVisual(chunk,scenes,mode) {
@@ -220,13 +257,13 @@ async function visualPlanFor(chunk,scenes,plan) {
   return result;
 }
 async function generateVisuals(plan,tl,onlyChunk=null) {
-  const segments=[], shotsTimeline=[];let chunkStart=0,previousVisual=null;
+  const segments=[], shotsTimeline=[],missing=[];let chunkStart=0,previousVisual=null;const unresolvedSequences=new Set();
   clearVisualReview();
   for(const chunk of plan.chunks) {
     if(onlyChunk && chunk.id!==onlyChunk) {
       chunkStart+=getState().audio[chunk.id].duration;
       const saved=pathFor("assets/visual-result_"+chunk.id+".json");
-      if(await Companion.exists(saved)) previousVisual=JSON.parse(await Companion.text(saved)).lastVisual;
+      if(await Companion.exists(saved)){const old=JSON.parse(await Companion.text(saved));previousVisual=old.lastVisual;for(const key of old.unresolvedSequences || [])unresolvedSequences.add(key);}
       continue;
     }
     await boundary();
@@ -320,14 +357,35 @@ async function generateVisuals(plan,tl,onlyChunk=null) {
             if(existing<0) clipPlan.push(clip);else clipPlan[existing]=clip;
             await saveClipPlan();
           }
-          const asset=await ensureVisual(assetId,shot.type,prompt,
-            shot.type==='image' && !legacyImage(id)?window.duration:undefined);
+          let asset;
+          const sequence=scene.sequence_id || scene.id;
+          try {
+            const prior=getState().video[assetId];
+            if(unresolvedSequences.has(sequence) && prior?.status!=='done'){
+              getState().video[assetId]={...prior,status:'manual-review',failureCategory:'dependency',error:'A previous clip in this sequence requires review.'};
+              throw new Error('A previous clip in this sequence requires review.');
+            }
+            if(prior?.failureCategory==='dependency')delete getState().video[assetId];
+            asset=await ensureVisual(assetId,shot.type,prompt,
+              shot.type==='image' && !legacyImage(id)?window.duration:undefined);
+            if(getState().visualReview)delete getState().visualReview[assetId];
+          } catch(error){
+            const failed=getState().video[assetId];
+            const canContinue=getHealth()?.promptRefinement && getState().settings.promptRefinement?.continueIndependent!==false && ['blocked','manual-review','rejected'].includes(failed?.status);
+            if(!canContinue)throw error;
+            unresolvedSequences.add(sequence);
+            const issue={id:assetId,scene:scene.id,sequence,reason:error.message,status:failed.status};missing.push(issue);
+            getState().visualReview=getState().visualReview || {};getState().visualReview[assetId]=issue;
+            record.error=error.message;if(clip)clip.status=failed.status;
+            await saveClipPlan();await checkpoint('Scene '+assetId+' needs review; continuing independent scenes.');
+            break;
+          }
           const duration=shot.type==='image'?window.duration:Math.min(window.duration,asset.duration);
           if(!Number.isFinite(duration) || duration<=0) throw new Error('Invalid visual duration for '+id);
           if(clip) {
             clip.end=clip.start+duration;clip.duration=duration;clip.end_frame=Math.round(clip.end*30);
             clip.narration=sliceNarration(clip.end);
-            clip.file=asset.file;clip.status='done';
+            clip.file=asset.file;clip.status='done';clip.prompt=asset.promptOverride || asset.prompt || prompt;clip.prompt_version=asset.promptVersion || 'original';
             await saveClipPlan();
           }
           segments.push({file:asset.file,type:shot.type,duration,scene:scene.id,shot:id,
@@ -339,7 +397,7 @@ async function generateVisuals(plan,tl,onlyChunk=null) {
       }
     }
     if(onlyChunk) {
-      await Companion.write(pathFor('assets/visual-result_'+chunk.id+'.json'),JSON.stringify({segments,shotsTimeline,lastVisual:previousVisual}), 'application/json');
+      await Companion.write(pathFor('assets/visual-result_'+chunk.id+'.json'),JSON.stringify({segments,shotsTimeline,lastVisual:previousVisual,missing,unresolvedSequences:[...unresolvedSequences]}), 'application/json');
       const review=[];
       for(const previous of plan.chunks) {
         const resultFile=pathFor('assets/visual-result_'+previous.id+'.json');
@@ -430,11 +488,15 @@ async function execute(stage) {
     await generateVisuals(plan,tl,stage.item);return {};
   }
   if(stage.kind==='assembly') {
-    const tl=JSON.parse(await Companion.text(pathFor('assets/timeline.json'))),segments=[],shots=[];
+    const tl=JSON.parse(await Companion.text(pathFor('assets/timeline.json'))),segments=[],shots=[],missing=[];
     for(const chunk of plan.chunks) {
       const result=JSON.parse(await Companion.text(pathFor('assets/visual-result_'+chunk.id+'.json')));
-      segments.push(...result.segments);shots.push(...result.shotsTimeline);
+      segments.push(...result.segments);shots.push(...result.shotsTimeline);missing.push(...(result.missing || []));
     }
+    if(missing.length)throw new Error(missing.length+' scene(s) require review. Independent scene outputs are saved; assembly is paused until coverage is complete.');
+    const timing=StudioPlans.timingReport(tl,segments,getState().videoLength);
+    await Companion.write(pathFor('assets/timing-report.json'),JSON.stringify(timing,null,2),'application/json');
+    if(getState().videoLength){getState().timing=timing;await checkpoint('Verified audio and visual coverage: '+timing.narrationSeconds.toFixed(2)+' seconds.');}
     await Companion.write(pathFor('assets/visual-timeline.json'),JSON.stringify(shots,null,2),'application/json');
     await Companion.write(pathFor('assets/assembly.json'),JSON.stringify({audio:plan.chunks.map(c=>getState().audio[c.id].file),segments},null,2),'application/json');
     await Companion.write(pathFor('assets/character-profile.json'),JSON.stringify({title:getState().title,characters:plan.characters || [],style:plan.style || ''},null,2),'application/json');

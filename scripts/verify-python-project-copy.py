@@ -65,7 +65,7 @@ def main():
                             response = client.head(f"/v1/file/projects/{state['id']}/{entry['file']}", headers=headers)
                             assert response.status_code == 200 and int(response.headers["content-length"]) > 0
                             checked += 1
-                if state.get("render", {}).get("status") == "complete":
+                if (state.get("render") or {}).get("status") == "complete":
                     assert client.head(f"/v1/file/projects/{state['id']}/output/final.mp4", headers=headers).status_code == 200
         after = inventory(copy)
         assert all(after.get(file) == digest for file, digest in before.items()), "Python startup or reads changed a copied file."

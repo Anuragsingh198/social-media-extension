@@ -15,7 +15,7 @@ globalThis.StudioWorkflowWorker = (() => {
   const localChrome={...chrome,tabs:{...chrome.tabs,sendMessage:(id,message)=>chrome.tabs.sendMessage(id,{...message,workflowCommand:active?.command})},runtime:{...chrome.runtime,sendMessage:message=>
     new Promise((resolve,reject)=>{
       try {
-        if(!handleStudioMessage(message,{id:chrome.runtime.id},resolve)) reject(new Error('Unsupported worker operation.'));
+        if(!handleStudioMessage({...message,workflowCommand:active?.command},{id:chrome.runtime.id},resolve)) reject(new Error('Unsupported worker operation.'));
       } catch(e) {reject(e);}
     })}};
   const browser=StudioBrowser.create({chrome,log:text=>{if(active) {active.message=text;active.state?.logs.push(new Date().toISOString()+' '+text);}},canRun:()=>active?.control==='run',getCommand:()=>active?.command});
@@ -78,7 +78,10 @@ globalThis.StudioWorkflowWorker = (() => {
         getControl:()=>active.control,boundary,checkpoint,browserAutomation:browser});
       const result=await engine.execute(command.stage);
       receipt={executor,command:command.id,ok:true,result};
-    } catch(e) {receipt={executor,command:command.id,ok:false,error:e.message};}
+    } catch(e) {
+      if(state && active?.control==='run' && !active.fenced) await checkpoint('Browser stage failed ('+command.stage.kind+'): '+e.message).catch(()=>{});
+      receipt={executor,command:command.id,ok:false,error:e.message};
+    }
     finally {
       clearInterval(timer);
       // A lost receipt is retried as the same command; generation itself is never retried here.

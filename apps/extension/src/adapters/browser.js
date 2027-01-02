@@ -38,6 +38,8 @@ globalThis.StudioBrowser = (() => {
     }
     async function prepareFlowVisual(kind='video') {
       const tab=await siteTab('flow');flowTabId=tab.id;
+      const installed=await chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>window.__storyStudioFlowVersion || 0});
+      if(installed?.[0]?.result && installed[0].result!==7) throw new Error('Refresh the Flow tab after reloading the extension, then resume.');
       await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});
       let result;
       try {result=await chrome.tabs.sendMessage(tab.id,{type:'flowMediaPreflight',kind});}
@@ -80,7 +82,7 @@ globalThis.StudioBrowser = (() => {
       if(msg.type==='studioTaskResult' && activeTask && msg.taskId===activeTask.taskId && sender.tab?.id===activeTask.tabId) activeTask.resolve(msg.result);
       if(msg.type==='status' && flowRun && msg.runId===flowRun.id && (!sender.tab || sender.tab.id===flowTabId)) {
         log(msg.text);
-        if(msg.finished) flowRun.resolve({success:Boolean(msg.success),submitted:msg.submitted,error:msg.error});
+        if(msg.finished) flowRun.resolve({success:Boolean(msg.success),submitted:msg.submitted,error:msg.error,...(msg.errorCode?{errorCode:msg.errorCode}:{}),...(msg.failureCategory?{failureCategory:msg.failureCategory}:{})});
       }
       if(msg.type==='studioStatus') log(msg.text);
     }

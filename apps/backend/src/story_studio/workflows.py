@@ -286,7 +286,7 @@ class Workflows:
     async def render(self, run):
         project = run["project"]
         state = self.state(project)
-        saved = state.get("render", {})
+        saved = state.get("render") or {}
         final = self.service.files.safe_file(f"projects/{project}/output/final.mp4")
         if saved.get("status") == "complete" and final.is_file():
             await self.finish(run, "complete", "Production complete.")

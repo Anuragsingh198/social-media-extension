@@ -1,7 +1,7 @@
 // Asset reuse and recovery, independent of the panel DOM and global workflow state.
 globalThis.StudioAssets = (() => {
   function create({Companion,chrome,getState,getHealth,getControl,boundary,checkpoint,
-    siteTab,browserTask,prepareFlowVisual,generateVisual,assetBase,paidPost}) {
+    siteTab,browserTask,prepareFlowVisual,generateVisual,assetBase,paidPost,refinePrompt}) {
     const projectRoot=id=>'projects/'+id+'/';
     const pathFor=rel=>projectRoot(getState().id)+rel;
     const normalizeAudio=file=>Companion.post('/v1/normalize-audio',{project:getState().id,file});
@@ -102,6 +102,19 @@ async function ensureVisual(id,kind,prompt,displayDuration) {
     if(await Companion.exists(pathFor(entry.file))) return entry;
     throw new Error('Saved '+kind+' is missing for '+id+'. Reset it explicitly to regenerate.');
   }
+  const journal=async()=>{if(getHealth()?.promptRefinement)await Companion.post('/v1/refinement/record',{project:currentState.id,item:id});};
+  if(entry?.status==='blocked'){await journal();throw new Error(entry.error || 'Flow blocked this generation. Review it in Flow.');}
+  if(['rejected','manual-review'].includes(entry?.status)){
+    if(kind==='video' && entry.errorCode==='FLOW_INVALID_PROMPT' && getHealth()?.promptRefinement && (currentState.settings.promptRefinement?.autoEnabled || entry.repairRequested)){
+      await boundary();
+      try {await refinePrompt(id);} catch(error){
+        Object.assign(entry,{status:'manual-review',repairError:error.message});await checkpoint('Format repair needs review for '+id+'.');await journal();throw error;
+      }
+      return ensureVisual(id,kind,prompt,displayDuration);
+    }
+    throw new Error(entry.repairError || entry.error || 'This scene requires review.');
+  }
+  prompt=entry?.promptOverride || prompt;
   if(entry?.status==='inflight') {
     const base=entry.base || assetBase(id);
     const findSaved=async()=> (await Companion.list('projects/'+currentState.id))
@@ -109,23 +122,31 @@ async function ensureVisual(id,kind,prompt,displayDuration) {
     let found=await findSaved();
     if(!found) {
       const recovered=await chrome.runtime.sendMessage({type:'recoverStagedAsset',projectId:currentState.id,
-        outputPath:folder+'/'+base,kind});
+        outputPath:folder+'/'+base,kind,prompt});
+      if(recovered?.errorCode==='FLOW_CONTENT_BLOCKED'){
+        Object.assign(entry,{status:'blocked',errorCode:recovered.errorCode,error:recovered.error});
+        await checkpoint('Flow blocked '+id+'. Review its provider notice before continuing.');await journal();
+      }
       if(recovered?.ok===false) throw new Error(recovered.error || 'Could not recover staged '+kind+' for '+id+'.');
       found=await findSaved();
     }
     if(found) {
       const file=found.path.slice(projectRoot(currentState.id).length);
-      entry=currentState.video[id]={status:'done',base:entry.base || assetBase(id),file,kind,
-        ...(kind==='video'?{duration:(await probe(file)).duration}:{}),
+      const info=kind==='video'?await probe(file):null;
+      if(info && (!info.streams?.includes('video') || !(info.duration>0))) throw new Error('Recovered file is not a valid video: '+file);
+      entry=currentState.video[id]={...entry,status:'done',base:entry.base || assetBase(id),file,kind,
+        ...(info?{duration:info.duration}:{}),
         ...(Number.isFinite(entry.displayDuration)?{displayDuration:entry.displayDuration}:{})};
-      await checkpoint('Recovered '+id+'.');return entry;
+      delete entry.error;delete entry.errorCode;delete entry.failureCategory;
+      await checkpoint('Recovered '+id+'.');await journal();return entry;
     }
     throw new Error(id+' may already have been submitted. Check Flow and reset this item to retry.');
   }
   await boundary();
   await prepareFlowVisual(kind);
   const base=assetBase(id);
-  entry=currentState.video[id]={status:'inflight',base,kind,
+  entry=currentState.video[id]={...entry,status:'inflight',base,kind,prompt,originalPrompt:entry?.originalPrompt || prompt,
+    error:undefined,errorCode:undefined,failureCategory:undefined,repairError:undefined,
     ...(kind==='image' && Number.isFinite(displayDuration)?{displayDuration}:{})};
   await checkpoint('Generating '+kind+' '+id+'.');
   if(getControl()==='stop') {delete currentState.video[id];await checkpoint('Stopped before submitting '+id+'.');await boundary();}
@@ -133,10 +154,17 @@ async function ensureVisual(id,kind,prompt,displayDuration) {
     outputPath:folder+'/'+base,projectId:currentState.id,prompt},
     {stallTimeout:120,maxWait:600,settle:4,minSize:250});
   if(!result.success) {
+    const code=result.errorCode,reason=result.error || 'Flow did not complete '+id+'.';
+    Object.assign(entry,{error:reason,errorCode:code,failureCategory:result.failureCategory});
+    if(code==='FLOW_CONTENT_BLOCKED' || code==='FLOW_INVALID_PROMPT' || code==='FLOW_PROMPT_REJECTED'){
+      entry.status=code==='FLOW_CONTENT_BLOCKED'?'blocked':code==='FLOW_PROMPT_REJECTED'?'manual-review':'rejected';
+      await checkpoint('Flow '+entry.status+' '+id+'.');await journal();
+      return ensureVisual(id,kind,prompt,displayDuration);
+    }
     if(result.submitted===false) {
       delete currentState.video[id];await checkpoint('Flow stopped before submitting '+id+'.');
-    }
-    throw new Error(result.error || 'Flow did not complete '+id+'.');
+    } else {await checkpoint('Flow needs recovery for '+id+'.');await journal();}
+    throw new Error(reason);
   }
   const files=await Companion.list('projects/'+currentState.id);
   const found=files.find(f=>f.path.startsWith(pathFor(folder+'/'+(entry.base || assetBase(id))+'.')) && f.size>0);
@@ -148,7 +176,8 @@ async function ensureVisual(id,kind,prompt,displayDuration) {
     entry.duration=info.duration;
   }
   Object.assign(entry,{status:'done',file});
-  await checkpoint('Saved '+kind+' '+id+'.');
+  delete entry.error;delete entry.errorCode;delete entry.failureCategory;
+  await checkpoint('Saved '+kind+' '+id+'.');await journal();
   return entry;
 }
     return {ensureAudio,ensureVisual};
