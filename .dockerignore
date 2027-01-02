@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+!.env.example
+.venv
+node_modules
+**/node_modules
+youtube-automation
+.local-backups
+__pycache__
+**/__pycache__
+.pytest_cache
+test-results
+playwright-report

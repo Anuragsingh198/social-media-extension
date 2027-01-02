@@ -1,6 +1,11 @@
 (() => {
-  if (window.__storyStudioFlowVersion===3) return;
-  window.__storyStudioFlowVersion=3;
+  let workflowCommand=null,workflowProject=null;
+  const sendWorker=message=>chrome.runtime.sendMessage({...message,
+    ...(workflowProject?{projectId:message.projectId || workflowProject}:{}),
+    ...(workflowCommand?{workflowCommand}:{})});
+
+  if (window.__storyStudioFlowVersion) return;
+  window.__storyStudioFlowVersion=8;
 
   let running = false;
   let stopRequested = false;
@@ -9,7 +14,7 @@
   const report = (text, extra = {}) => {
     try {
       if (!chrome.runtime?.id) return;
-      chrome.runtime.sendMessage({ type: 'status', text, runId:activeRunId, ...extra }).catch(() => {});
+      sendWorker({ type: activeRunId?'status':'studioStatus', text, runId:activeRunId, ...extra }).catch(() => {});
     } catch {}
   };
 
@@ -94,7 +99,7 @@
     let clicked = false;
     try {
       if (chrome.runtime?.id) {
-        const res = await chrome.runtime.sendMessage({ type: 'trustedClick', x:clickX, y:clickY });
+        const res = await sendWorker({ type: 'trustedClick', x:clickX, y:clickY });
         clicked = Boolean(res && res.ok);
       }
     } catch {}
@@ -165,23 +170,40 @@
   }
 
   // Best-effort detection of a generation error message that appeared during this attempt
-  function detectError() {
-    const alerts = [...document.querySelectorAll('[role="alert"], [aria-live="assertive"], .error')];
-    for (const el of alerts) {
-      const t = (el.textContent || '').trim();
-      if (/fail|error|couldn'?t generate|unable to generate|try again|something went wrong|policy/i.test(t)) {
-        return t.slice(0, 120);
-      }
+  function flowErrorNotices() {
+    return [...document.querySelectorAll('[role="alert"], [aria-live="assertive"], .error')].map(el=>(el.textContent || '').trim()).filter(text=>/fail|error|invalid|unsupported|rejected|couldn'?t generate|unable to generate|try again|something went wrong|policy|credits/i.test(text));
+  }
+  function detectError(before=[]) {
+    const prior=new Map();for(const text of before)prior.set(text,(prior.get(text)||0)+1);
+    const current=new Map();
+    for(const text of flowErrorNotices()){
+      current.set(text,(current.get(text)||0)+1);
+      if(current.get(text)>(prior.get(text)||0))return text.slice(0,1000);
     }
     return null;
+  }
+  function flowFailure(reason) {
+    if(/content policy|safety|unsafe|minor|blocked|sexual|violence|hate/i.test(reason))return {errorCode:'FLOW_CONTENT_BLOCKED',category:'policy'};
+    if(/insufficient credits|not enough credits|out of credits|credit balance/i.test(reason))return {errorCode:'FLOW_CREDITS',category:'credits'};
+    if(/network|failed to fetch|service unavailable|connection|HTTP [45]\d\d/i.test(reason))return {errorCode:'FLOW_SERVICE_ERROR',category:'network'};
+    if(/prompt (?:is )?too long|unsupported (?:prompt format|syntax|parameters?|characters?)|invalid prompt (?:format|syntax|parameters?)|prompt exceeds/i.test(reason))return {errorCode:'FLOW_INVALID_PROMPT',category:'format'};
+    if(/prompt.{0,40}reject|invalid prompt|unsupported prompt|prompt.{0,40}not supported/i.test(reason))return {errorCode:'FLOW_PROMPT_REJECTED',category:'rejection'};
+    if(/temporar|try again later|generation failed|unable to generate/i.test(reason))return {errorCode:'FLOW_TEMPORARY',category:'temporary'};
+    return {errorCode:'FLOW_UNKNOWN_FAILURE',category:'unknown'};
   }
   function unusualActivityWarning() {
     const text=document.body?.innerText || '';
     return /(?:we noticed|we've noticed|we’ve noticed) (?:some )?unusual activity/i.test(text);
   }
   function activityWarningError() {
-    return new Error('Flow reported unusual activity. Automation stopped. Review the warning and Flow Help Center before continuing.');
+    const error=new Error('Flow reported unusual activity. Automation stopped. Review the warning and Flow Help Center before continuing.');error.code='ACCOUNT_RESTRICTED';return error;
   }
+
+  function flowBlockedCount() {
+    const text=(document.body?.innerText || '').replace(/\s+/g,' ');
+    return (text.match(/this result was blocked because it may include a minor in an unsafe context/ig) || []).length;
+  }
+  const flowBlockedReason='Flow blocked this generation under its child-safety rules. Review the result in Flow and use Send feedback if you believe this is an error. Automatic generation has stopped.';
 
   // Dynamically waits until new image/video appears and settles.
   // While Flow reports active generation, it keeps waiting past the soft stall timeout.
@@ -196,6 +218,7 @@
     while (Date.now() - start < hardCapMs) {
       if (stopRequested) return { status: 'stopped' };
       if(unusualActivityWarning()) throw activityWarningError();
+      if(flowBlockedCount()>(opts.blockedBefore || 0))return {status:'blocked',reason:flowBlockedReason};
 
       const now = allMedia().filter((m) => {
         if (seen.has(m.url) || (expectedType && m.kind !== expectedType)) return false;
@@ -217,13 +240,10 @@
         lastChange = Date.now();
       }
 
+      const err = detectError(opts.errorsBefore || []);
+      if (err) return {status:'error',reason:err,...flowFailure(err)};
       if (found.length && !isGenerating() && Date.now() - lastChange >= opts.settle * 1000) {
-        return { status: 'ok', items: found };
-      }
-
-      const err = detectError();
-      if (err && !found.length) {
-        return { status: 'error', reason: err };
+        return {status:'ok',items:found};
       }
 
       const elapsed = Date.now() - start;
@@ -246,15 +266,149 @@
   }
 
   // ---------- downloading ----------
-  async function saveVisual(url,kind,outputPath,projectId) {
-    const response=await fetch(url,{credentials:'include'});
-    if(!response.ok) throw new Error('Could not read generated media.');
-    const blob=await response.blob();
+  function flowEditPath(raw=location.href) {
+    try {return /\/project\/[^/]+\/edit\/[^/]+\/?$/.test(new URL(raw,location.href).pathname)?new URL(raw,location.href).pathname.replace(/\/$/,''):null;}catch{return null;}
+  }
+  function flowDownloadButton(root) {
+    const candidates=[...root.querySelectorAll('button,[role="button"],a[download]')].filter(isVisible);
+    const labels=el=>[el.getAttribute('aria-label'),el.getAttribute('title'),el.innerText,
+      ...(el.getAttribute('aria-labelledby') || '').split(/\s+/).map(id=>document.getElementById(id)?.textContent)].filter(Boolean).map(text=>text.trim());
+    const named=candidates.filter(el=>labels(el).some(text=>/^(download|download media|download video|download clip)$/i.test(text)));
+    const preferred=named.filter(el=>labels(el).some(text=>/^download media$/i.test(text)));
+    const pool=preferred.length?preferred:named;
+    return pool.length===1?pool[0]:null;
+  }
+  function flowEditorMatches(item) {
+    const path=flowEditPath();
+    if(!path) return false;
+    if(item.editPath) return path===item.editPath;
+    const expected=promptComparable(item.prompt);
+    if(expected.length<40) return false;
+    // The editor may have several hidden preview videos and a different blob URL.
+    // Match the saved submitted prompt in history, excluding the editable composer.
+    return [...document.querySelectorAll('p,span,div,[role="paragraph"]')].some(el=>isVisible(el)&&
+      !el.closest('textarea,input,[contenteditable="true"]')&&
+      [el.innerText,el.textContent].some(text=>promptComparable(text)===expected));
+  }
+  function flowMatchingLink(item,mediaElement) {
+    const links=[...document.querySelectorAll('a[href]')].filter(link=>isVisible(link)&&flowEditPath(link.href));
+    if(item.editPath){const exact=links.filter(link=>flowEditPath(link.href)===item.editPath);return exact[0] || null;}
+    const live=mediaElement?.isConnected && srcOf(mediaElement)===item.url?mediaElement:
+      [...document.querySelectorAll('video,img')].find(el=>srcOf(el)===item.url);
+    const own=live?.closest('a[href]');if(own && flowEditPath(own.href))return own;
+    const expected=promptComparable(item.prompt);
+    if(expected.length<40)return null;
+    const matching=links.filter(link=>[...link.querySelectorAll('p,span,div,[role="paragraph"]')].some(el=>
+      !el.closest('[contenteditable="true"],textarea') && [el.innerText,el.textContent].some(text=>promptComparable(text)===expected)));
+    const paths=new Set(matching.map(link=>flowEditPath(link.href)));
+    return paths.size===1?matching[0]:null;
+  }
+  async function openMatchingFlow(item,mediaElement) {
+    const originalLink=mediaElement && srcOf(mediaElement)===item.url?mediaElement.closest('a[href]'):null;
+    const originalPath=originalLink?flowEditPath(originalLink.href):null;
+    if(!item.editPath && originalPath){
+      item={...item,editPath:originalPath};
+      const receipt=await sendWorker({type:'rememberFlowOutput',...item});
+      if(!receipt?.ok)throw new Error(receipt?.error || 'Could not save the generated clip identity.');
+    }
+    for(let attempt=0;attempt<30;attempt++){
+      if(stopRequested)throw new Error('Stopped while locating the saved clip.');
+      if(flowEditorMatches(item))return item;
+      const link=flowMatchingLink(item,mediaElement);
+      if(link){
+        const editPath=flowEditPath(link.href);item={...item,editPath};
+        const receipt=await sendWorker({type:'rememberFlowOutput',...item,editPath});
+        if(!receipt?.ok)throw new Error(receipt?.error || 'Could not save the exact clip identity.');
+        await moveAndClick(link);
+      }
+      await sleep(500);
+    }
+    return item;
+  }
+  async function nativeFlowDownload(item,mediaElement) {
+    if(item.kind!=='video') throw new Error('Use the matching image download in Flow and import it in Recovery.');
+    item=await openMatchingFlow(item,mediaElement);
+    let download;
+    if(flowEditorMatches(item) && flowBlockedCount()>0){const error=new Error(flowBlockedReason);error.code='FLOW_CONTENT_BLOCKED';throw error;}
+    if(flowEditorMatches(item)) download=flowDownloadButton(document);
+    // A gallery control must belong to the exact generated tile.
+    const ownImages=new Set(mediaElement?.parentElement?.querySelectorAll('img') || []);
+    for(let root=download?null:mediaElement?.parentElement;root && root!==document.body;root=root.parentElement){
+      const others=[...root.querySelectorAll('video')].filter(el=>srcOf(el)&&srcOf(el)!==item.url);
+      const otherImages=[...root.querySelectorAll('img')].filter(el=>!ownImages.has(el) && (el.naturalWidth>=120 || (el.getBoundingClientRect?.().width || 0)>=120));
+      if(others.length || otherImages.length) break;
+      root.dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));
+      download=flowDownloadButton(root);if(download) break;
+    }
+    if(!download && mediaElement?.isConnected){
+      const link=mediaElement.closest('a[href]');
+      let expectedPath=link?flowEditPath(link.href):null;
+      const before=flowEditPath();
+      await moveAndClick(link || mediaElement);
+      for(let attempt=0;attempt<20&&!download;attempt++){
+        await sleep(200);
+        // Without a saved link identity, require the exact submitted prompt in the editor.
+        if(flowEditorMatches({...item,...(expectedPath?{editPath:expectedPath}:{})})){
+          download=flowDownloadButton(document);
+          if(download && expectedPath)item={...item,editPath:expectedPath};
+        }
+      }
+    }
+    if(!download) throw new Error('The selected Flow editor does not match this task yet. Open the generated clip and resume so Story Studio can use its download icon; do not reset the generation.');
+    if(flowEditorMatches(item)){
+      const remembered=await sendWorker({type:'rememberFlowOutput',...item,editPath:flowEditPath()});
+      if(!remembered?.ok)throw new Error(remembered?.error || 'Could not retain the selected clip identity.');
+    }
+    const begun=await sendWorker({type:'beginFlowDownload',...item});
+    if(!begun?.ok) throw new Error(begun?.error || 'Could not track the Flow download.');
+    if(!begun.alreadyStarted){
+      report('Clicking the selected clip’s download icon...');
+      await moveAndClick(download);
+      for(let attempt=0;attempt<15;attempt++){
+        await sleep(150);
+        const originals=[...document.querySelectorAll('[role="menuitem"],[role="option"],button,span')]
+          .filter(el=>isVisible(el)&&/^(?:\d+p\s*)?original(?:\s+size)?(?:\s+\d+p)?$/i.test((el.innerText || el.textContent || '').replace(/\s+/g,' ').trim()));
+        if(originals.length){await moveAndClick(originals[0].closest('[role="menuitem"],[role="option"],button') || originals[0]);break;}
+      }
+    }
+    report('Waiting for Flow’s original video download...');
+    const deadline=Date.now()+120000;
+    while(Date.now()<deadline){
+      if(stopRequested)throw new Error('Download wait stopped. The existing clip and download record are retained.');
+      const result=await sendWorker({type:'collectFlowDownload',...item});
+      if(!result?.ok)throw new Error(result?.error || 'Could not collect the Flow video download.');
+      if(result.localPath)return result.localPath;
+      await sleep(1000);
+    }
+    throw new Error('The Flow download is still pending. Check Chrome Downloads and resume; the video will not be generated again.');
+  }
+  async function saveVisual(url,kind,outputPath,projectId,mediaElement,prompt) {
+    const item={url,kind,outputPath,projectId,prompt};
+    const remembered=await sendWorker({type:'rememberFlowOutput',...item});
+    if(!remembered?.ok) throw new Error(remembered?.error || 'Could not preserve the generated output reference.');
+    report('Downloading generated '+kind+'...',{outputConfirmed:true,phase:'downloading'});
+    if(kind==='video') return nativeFlowDownload(item,mediaElement);
+    let workerError;
+    if(url.startsWith('https:')) {
+      const result=await sendWorker({type:'downloadFlowOutput',...item});
+      if(result?.ok) return result.localPath;
+      workerError=result?.error;
+      if(workerError?.includes('companion upload failed')) throw new Error(workerError);
+    }
+    let blob;
+    try {
+      const response=await fetch(url,{credentials:'include',signal:AbortSignal.timeout(120000)});
+      if(response.ok)blob=await response.blob();
+    }catch { /* Try Flow's own original-size downloader below. */ }
+    if(!blob){
+      if(kind==='video')return nativeFlowDownload(item,mediaElement);
+      throw new Error(workerError || 'Flow generated the image, but reading it failed. Use its Download control and import it in Recovery.');
+    }
     const dataUrl=await new Promise((resolve,reject)=>{
       const reader=new FileReader();
-      reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob);
+      reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(new Error('Could not read the generated media bytes. The output reference is retained.'));reader.readAsDataURL(blob);
     });
-    const stored=await chrome.runtime.sendMessage({type:'storeAsset',url:dataUrl,kind,outputPath,projectId});
+    const stored=await sendWorker({type:'storeAsset',url:dataUrl,kind,outputPath,projectId});
     if(!stored?.ok) throw new Error(stored?.error || 'Could not store media.');
     return stored.localPath;
   }
@@ -302,7 +456,7 @@
   // ---------- Generate one Story Studio visual ----------
   async function generateStudioVisual(item,opts) {
     running=true;stopRequested=false;
-    let submitted=false;
+    let submitted=false,outputConfirmed=false;
     try {
       await selectMediaMode(item.type);
       if(stopRequested) throw new Error('Stopped before generation.');
@@ -322,18 +476,21 @@
       if(stopRequested) throw new Error('Stopped before generation.');
       if(unusualActivityWarning()) throw activityWarningError();
       allMedia().forEach(m=>seen.add(m.url));
+      const blockedBefore=flowBlockedCount(),errorsBefore=flowErrorNotices();
       submitted=true;
       await moveAndClick(btn);
-      report('Clicked Generate for '+item.outputPath+', waiting...');
-      const result=await waitForMedia(seen,opts,item.type);
+      report('Clicked Generate for '+item.outputPath+', waiting...',{phase:'generating'});
+      const result=await waitForMedia(seen,{...opts,blockedBefore,errorsBefore},item.type);
       if(result.status==='stopped') throw new Error('Generation stopped.');
-      if(result.status==='error') throw new Error(result.reason);
+      if(result.status==='blocked'){const error=new Error(result.reason);error.code='FLOW_CONTENT_BLOCKED';throw error;}
+      if(result.status==='error'){const error=new Error(result.reason);error.code=result.errorCode;error.failureCategory=result.category;throw error;}
       const media=result.items[0];
       if(!media) throw new Error('Flow returned no visual.');
-      const saved=await saveVisual(media.url,media.kind,item.outputPath,item.projectId);
+      outputConfirmed=true;
+      const saved=await saveVisual(media.url,media.kind,item.outputPath,item.projectId,media.el,item.prompt);
       report('Saved '+saved,{finished:true,success:true,submitted});
     } catch(e) {
-      report('Stopped: '+e.message,{finished:true,success:false,submitted,error:e.message});
+      report('Stopped: '+e.message,{finished:true,success:false,submitted,outputConfirmed,error:e.message,errorCode:e.code,failureCategory:e.failureCategory});
     } finally {removeCursor();running=false;}
   }
 
@@ -343,12 +500,22 @@
         e=>sendResponse({ok:false,error:e.message}));
       return true;
     }
+    if(msg.type==='flowRecoverDownload') {
+      if(running){sendResponse({ok:false,error:'A Flow task is already active. Stop it before recovering this download.'});return;}
+      if(msg.item?.kind!=='video' || typeof msg.item.prompt!=='string' || !msg.item.projectId || !msg.item.outputPath){sendResponse({ok:false,error:'No saved generated-clip identity is available.'});return;}
+      workflowProject=msg.item.projectId;workflowCommand=msg.workflowCommand || null;activeRunId=null;
+      running=true;stopRequested=false;
+      const media=[...document.querySelectorAll('video')].find(el=>srcOf(el)===msg.item.url);
+      nativeFlowDownload(msg.item,media).then(localPath=>sendResponse({ok:true,localPath}),error=>sendResponse({ok:false,error:error.message,errorCode:error.code})).finally(()=>{running=false;removeCursor();});
+      return true;
+    }
     if(msg.type==='studioGenerateVisual') {
       if(running) {sendResponse({ok:false,error:'A Story Studio visual is already generating.'});return;}
       if(!msg.runId || !msg.item?.outputPath || !msg.item?.projectId ||
         !['image','video'].includes(msg.item.type) || typeof msg.item.prompt!=='string') {
         sendResponse({ok:false,error:'Invalid Story Studio visual request.'});return;
       }
+      workflowCommand=msg.item.workflowCommand || null;workflowProject=msg.item.projectId;
       activeRunId=msg.runId;
       generateStudioVisual(msg.item,msg.opts || {});
       sendResponse({ok:true});return;
