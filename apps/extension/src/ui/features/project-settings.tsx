@@ -1,7 +1,7 @@
 import {useState} from 'react';
 import {Action} from '../components/controls';
 type Loaded={settings:Record<string,any>;expected:string;locks:Record<string,string>;videoLength?:{targetSeconds:number}};
-const fields=[['ratio','Aspect ratio','select',['16:9','9:16','1:1']],['visualMode','Visual format','select',['image','video','mixed']],['visualSeconds','Seconds per image','number'],['clipSeconds','Maximum clip seconds','number'],['voiceId','ElevenLabs voice ID','text'],['voiceLabel','Browser voice label','text'],['retryChecks','Connection retries','number'],['musicVolume','Music volume','number']] as const;
+const fields=[['writerPlatform','Story writer','select',['claude','chatgpt']],['ratio','Aspect ratio','select',['16:9','9:16','1:1']],['visualMode','Visual format','select',['image','video','mixed']],['visualSeconds','Seconds per image','number'],['clipSeconds','Maximum clip seconds','number'],['voiceId','ElevenLabs voice ID','text'],['voiceLabel','Browser voice label','text'],['retryChecks','Connection retries','number'],['musicVolume','Music volume','number']] as const;
 const ids:Record<string,string>={ratio:'studioRatio',visualMode:'visualMode',visualSeconds:'visualSeconds',clipSeconds:'clipSeconds',voiceId:'voiceId',voiceLabel:'voiceLabel',retryChecks:'retryCount',musicVolume:'musicVolume'};
 export function ProjectSettings({project,onSaved}:{project:string;onSaved:()=>Promise<void>}){
  const [loaded,setLoaded]=useState<Loaded|null>(null),[draft,setDraft]=useState<Record<string,any>>({}),[voice,setVoice]=useState('{}'),[busy,setBusy]=useState(false),[status,setStatus]=useState('Load the current settings to edit. Stop production before saving.');

@@ -61,7 +61,7 @@ def create_app(root=None, announce=False):
         if request.method == "PUT":
             match = re.fullmatch(r"/v1/file/projects/([^/]+)/(.+)", path)
             project = match[1] if match else None
-        elif request.method == "POST" and (path.startswith("/v1/refinement/") and not path.endswith("/list") or path in ("/v1/import-download", "/v1/import-visual-download", "/v1/fit-narration", "/v1/normalize-audio", "/v1/claude", "/v1/tts", "/v1/render", "/v1/settings/save", "/v1/prompts/edit", "/v1/prompts/activate", "/v1/prompts/default", "/v1/prompts/archive")):
+        elif request.method == "POST" and (path.startswith("/v1/refinement/") and not path.endswith("/list") or path in ("/v1/import-download", "/v1/import-visual-download", "/v1/fit-narration", "/v1/normalize-audio", "/v1/claude", "/v1/tts", "/v1/render", "/v1/profiles/configure", "/v1/profiles/route", "/v1/profiles/acknowledge", "/v1/settings/save", "/v1/prompts/edit", "/v1/prompts/activate", "/v1/prompts/default", "/v1/prompts/archive")):
             try:
                 data = json.loads(await request.body())
                 project = data.get("project")
@@ -135,7 +135,7 @@ def create_app(root=None, announce=False):
     @app.get("/v1/health")
     async def health():
         return {"ok": True, "ffmpeg": await service.media.health(), "elevenLabsApi": bool(os.getenv("ELEVENLABS_API_KEY")),
-            "claudeApi": bool(os.getenv("ANTHROPIC_API_KEY") and os.getenv("ANTHROPIC_MODEL")), "backendWorkflows": True, "cloudSync": True, "storageBrowser": True, "contextAuthority": True, "promptVersions": True, "narrationTiming": True, "promptRefinement": True}
+            "claudeApi": bool(os.getenv("ANTHROPIC_API_KEY") and os.getenv("ANTHROPIC_MODEL")), "backendWorkflows": True, "cloudSync": True, "storageBrowser": True, "contextAuthority": True, "promptVersions": True, "narrationTiming": True, "promptRefinement": True,"profileManagement":True,"mediaHealthError":service.media._health_error}
 
     @app.post('/v1/context/load')
     async def context_load(request: Request):
@@ -145,6 +145,18 @@ def create_app(root=None, announce=False):
         result = await service.cloud.load_context(project, key)
         # Access records and encryption material never leave the backend.
         return {'project': project, 'source': result['source'], 'revision': result['revision']}
+
+    @app.post('/v1/profiles/{action}')
+    async def profile_action(request: Request, action: str):
+        data=await payload(request)
+        if action=='heartbeat':return service.profiles.heartbeat(data)
+        project=data.get('project');authorize(request,project,action in ('configure','route','acknowledge'))
+        if action=='list':return service.profiles.public(project)
+        if action=='assign':return await service.workflows.reassign(project,data.get('profileId'))
+        if action not in ('configure','route','acknowledge'):raise ServiceError('Unknown profile action.',404)
+        active=service.access.active(project)
+        if service.workflows.public(project)['active'] or active and active['owner']!='Cloud write':raise ServiceError('Stop production before changing profile routing or availability.',409)
+        return getattr(service.profiles,action)(project,data)
 
     @app.post('/v1/settings/{action}')
     async def project_settings(request: Request, action: str):
@@ -274,9 +286,9 @@ def create_app(root=None, announce=False):
         if action == "claim":
             return await workflows.claim(project, data.get("executor"), credentials(request)[0])
         if action == "heartbeat":
-            return workflows.heartbeat(project, data.get("executor"), data.get("command"), data.get("message"))
+            return workflows.heartbeat(project, data.get("executor"), data.get("command"), data.get("message"),data.get("phase"))
         if action == "complete":
-            return await workflows.complete(project, data.get("executor"), data.get("command"), data.get("ok") is True, data.get("result"), data.get("error"))
+            return await workflows.complete(project, data.get("executor"), data.get("command"), data.get("ok") is True, data.get("result"), data.get("error"),data.get("errorCode"))
         raise ServiceError("Unknown workflow action.", 404)
 
     @app.post('/v1/storage/inspect')
@@ -586,7 +598,7 @@ def create_app(root=None, announce=False):
         if result.get("stop_reason") == "max_tokens":
             raise ServiceError("Claude output was truncated. Increase max tokens or shorten the story.")
         text = "\n".join(c["text"] for c in result.get("content", []) if c.get("type") == "text")
-        if data.get("task") in ("story", "scenes", "visuals") or re.fullmatch(r"refinement_[a-f0-9]{32}",str(data.get("task", ""))):
+        if data.get("task") in ("story", "scenes", "visuals") or re.fullmatch(r"(?:refinement_[a-f0-9]{32}|visuals_[a-zA-Z0-9_-]{1,80})",str(data.get("task", ""))):
             service.write(project, lease, f"projects/{project}/assets/{data['task']}-response.txt", text.encode())
         return {"text": text}
 

@@ -4,8 +4,8 @@
     ...(workflowProject?{projectId:message.projectId || workflowProject}:{}),
     ...(workflowCommand?{workflowCommand}:{})});
 
-  if (window.__flowStudioAssistantVersion === 'version-guard-13') return;
-  window.__flowStudioAssistantVersion = 'version-guard-13';
+  if (window.__flowStudioAssistantVersion) return; // A different version requires a page refresh; never attach duplicate listeners.
+  window.__flowStudioAssistantVersion = 'version-guard-14';
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let stopRequested = false;
@@ -147,9 +147,9 @@
   function claudeResponseRoot() {
     const primary='.font-claude-message, [data-testid="assistant-message"], [data-message-author-role="assistant"], main .prose';
     const candidates=selector=>[...document.querySelectorAll(selector)].filter(el=>
-      !el.closest('[data-message-author-role="user"], .font-user-message') && (el.textContent || '').trim());
+      isVisible(el) && !el.closest('[data-message-author-role="user"], .font-user-message') && (el.textContent || '').trim());
     const nodes=candidates(primary);
-    return nodes[nodes.length-1] || candidates('[data-is-streaming], article').at(-1) || null;
+    return nodes[nodes.length-1] || candidates('[data-testid="assistant-response"], article[aria-label*="assistant" i]').at(-1) || null;
   }
   function claudeResponseText() {
     const root=claudeResponseRoot();if(!root) return '';
@@ -179,7 +179,7 @@
     const selector=site==='chatgpt' ? '[data-message-author-role="assistant"]' :
       '.font-claude-message, [data-is-streaming], main .prose, article';
     const nodes=[...document.querySelectorAll(selector)];
-    const root=nodes[nodes.length-1];
+    const root=site==='claude'?claudeResponseRoot():nodes[nodes.length-1];
     if(!root) return '';
     function convert(node) {
       if(node.nodeType===Node.TEXT_NODE) return node.textContent;
@@ -189,6 +189,7 @@
       const body=[...node.childNodes].map(convert).join('');
       if(/^h[1-6]$/.test(tag)) return '\n\n'+'#'.repeat(Number(tag[1]))+' '+body.trim()+'\n\n';
       if(tag==='p' || tag==='div' || tag==='section') return '\n\n'+body.trim()+'\n\n';
+      if(tag==='pre')return '\n\n```'+(node.querySelector('code')?.className?.match(/language-(\w+)/)?.[1]||'')+'\n'+node.textContent+'\n```\n\n';
       if(tag==='br') return '\n';
       if(tag==='strong' || tag==='b') return '**'+body+'**';
       if(tag==='em' || tag==='i') return '*'+body+'*';
@@ -203,13 +204,19 @@
       return Boolean(document.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop" i]'));
     }
     if (site === 'claude') {
-      return Boolean(document.querySelector('[data-is-streaming="true"], button[aria-label*="Stop" i]'));
+      const root=claudeResponseRoot();
+      const marker=root?.closest('[data-is-streaming]');
+      if(marker?.getAttribute('data-is-streaming')==='true')return true;
+      if(marker?.getAttribute('data-is-streaming')==='false')return false;
+      const indicators=[...document.querySelectorAll('[data-is-streaming="true"],button[aria-label*="Stop" i]')].filter(isVisible);
+      return indicators.some(el=>el.matches('button') || !root || el===root || el.contains(root) || root.contains(el));
     }
     return false;
   }
 
   async function runTextTask(site, promptText, task, projectId) {
     stopRequested = false;
+    let submitted=false;
     try {
       const { studioControls = {} } = await chrome.storage.local.get(['studioControls']);
       const cfg = studioControls[site] || {};
@@ -217,6 +224,7 @@
       if (!box) throw new Error(`${site} prompt box not found on this page.`);
 
       const beforeText = getLastAssistantText(site);
+      let conversation=/\/(?:chat|c)\//.test(location.pathname)?location.pathname:null;
       report(`Sending ${task} prompt to ${site}...`);
       await moveAndClick(box);
       if(stopRequested) throw new Error('Stopped');
@@ -225,18 +233,21 @@
       if(stopRequested) throw new Error('Stopped');
       const btn = (cfg.button && document.querySelector(cfg.button.selector)) || autoFindButton(site, box);
       if (!btn) throw new Error(`${site} Send button not found on this page.`);
-      await moveAndClick(btn);
+      submitted=true;await moveAndClick(btn);
 
       report(`Waiting for ${site} to finish ${task}...`);
       const start = Date.now();
       let lastText = beforeText;
-      let stableAt = 0;
+      let stableAt = 0,lastReport=0;
 
       while (Date.now() - start < 600000) {
         if (stopRequested) { report('Stopped.', { finished: true }); return {ok:false,error:'Stopped'}; }
         await sleep(1500);
+        if(conversation && location.pathname!==conversation)throw new Error('Writer conversation changed during this task. Return to its original conversation and resume; the prompt will not be sent again automatically.');
         const nowText = getLastAssistantText(site);
+        if(!conversation && nowText && nowText!==beforeText)conversation=location.pathname;
         const busy = isStreaming(site);
+        if(Date.now()-lastReport>15000){report('Writer '+task+': '+nowText.length+' characters; '+(busy?'streaming':'checking completion')+'.');lastReport=Date.now();}
         if(site==='claude' && nowText!==beforeText && /^you stopped claude['’]s response[.!]?$/i.test(nowText.trim()))
           throw new Error('Claude response was stopped. Resume to request it again.');
         if (nowText && nowText !== beforeText) {
@@ -244,13 +255,16 @@
             lastText = nowText;
             stableAt = Date.now();
           } else if ((!busy && Date.now() - stableAt >= 3500) ||
-            (site==='claude' && ['scenes','visuals'].includes(task) && completePlanJson(nowText) && Date.now()-stableAt>=10000)) {
+            (site==='claude' && (task==='scenes' || task==='visuals' || task.startsWith('visuals_')) && completePlanJson(nowText) && Date.now()-stableAt>=10000)) {
             const resultText=(task==='script' || task==='story') ? (getLastMarkdown(site) || nowText) : nowText;
-            report(`Captured ${site} response for ${task}.`, { finished: true });
-            if(['story','scenes','visuals'].includes(task) || /^refinement_[a-f0-9]{32}$/.test(task)) {
-              const saved=await sendWorker({type:'storeTextResponse',task,text:resultText,projectId});
+            if(!resultText.trim() || /^you stopped/i.test(resultText.trim()))throw new Error('Writer response is empty or interrupted. Saved work is unchanged.');
+            report('Writer completed '+task+'; saving '+resultText.length+' characters.');
+            if(['story','scenes','visuals'].includes(task) || /^(?:refinement_[a-f0-9]{32}|visuals_[a-zA-Z0-9_-]{1,80})$/.test(task)) {
+              let saved;
+              for(let attempt=0;attempt<3;attempt++){saved=await sendWorker({type:'storeTextResponse',task,text:resultText,projectId});if(saved?.ok)break;report('Writer response is complete; retrying its saved receipt ('+(attempt+1)+'/3).');await sleep(500);}
               if(!saved?.ok) throw new Error(saved?.error || 'Could not save writer response.');
             }
+            report('Saved writer response for '+task+'; returning completion receipt.',{finished:true});
             return {ok:true,resultText};
           }
         }
@@ -258,7 +272,7 @@
       throw new Error(`${site} response did not finish within the time limit.`);
     } catch (e) {
       report(`Studio error: ${e.message}`, { finished: true });
-      return {ok:false,error:e.message};
+      return {ok:false,error:e.message,submitted};
     } finally {
       removeCursor();
     }

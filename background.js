@@ -4,6 +4,10 @@ const flowDownloads=FlowDownloads.create({store:VisualRecoveryStore,companion:Co
   const result=await nativeVisualDownloads.collect(item);if(result.pending)throw new Error('The existing Flow download is still pending. Check Chrome Downloads and resume after it completes.');return result.localPath;
 }});
 async function recoverFlowPage(item,asset) {
+  if(!asset.editPath){
+    const saved='projects/'+item.projectId+'/assets/flow-identity_'+item.outputPath.split('/').pop()+'.json';
+    if(await Companion.exists(saved)){const identity=JSON.parse(await Companion.text(saved));asset={...asset,editPath:identity.editPath,prompt:asset.prompt || item.prompt};}
+  }
   if(asset.editPath && !FlowDownloads.validEditPath(asset.editPath))throw new Error('The saved Flow editor identity is invalid. Open the correct clip for review.');
   const tabs=(await chrome.tabs.query({})).filter(tab=>{try{const url=new URL(tab.url || '');return url.protocol==='https:'&&['labs.google','flow.google','flow.google.com'].includes(url.hostname);}catch{return false;}});
   const exact=asset.editPath?tabs.filter(tab=>new URL(tab.url).pathname===asset.editPath):[];
@@ -16,7 +20,7 @@ async function recoverFlowPage(item,asset) {
     if(!ready)throw new Error('The saved Flow clip did not finish opening. Resume after it loads.');
   }
   const installed=await chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>window.__storyStudioFlowVersion || 0});
-  if(installed?.[0]?.result && installed[0].result!==7)throw new Error('Refresh the Flow tab after reloading the extension, then resume the existing download.');
+  if(installed?.[0]?.result && installed[0].result!==8)throw new Error('Refresh the Flow tab after reloading the extension, then resume the existing download.');
   await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});
   const result=await chrome.tabs.sendMessage(tab.id,{type:'flowRecoverDownload',workflowCommand:item.workflowCommand || null,
     item:{...item,url:asset.remoteUrl || tab.url,prompt:asset.prompt,editPath:asset.editPath}});
@@ -148,7 +152,7 @@ function handleStudioMessageInner(msg, sender, sendResponse) {
       try {
         const {activeCompanionProject}=await chrome.storage.local.get('activeCompanionProject');
         const id=msg.projectId || activeCompanionProject?.id;
-        if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(id || '') || !(['story','scenes','visuals'].includes(msg.task) || /^refinement_[a-f0-9]{32}$/.test(msg.task || ''))) throw new Error('No active project.');
+        if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(id || '') || !(['story','scenes','visuals'].includes(msg.task) || /^(?:refinement_[a-f0-9]{32}|visuals_[a-zA-Z0-9_-]{1,80})$/.test(msg.task || ''))) throw new Error('No active project.');
         await Companion.write('projects/'+id+'/assets/'+msg.task+'-response.txt',msg.text);
         sendResponse({ok:true});
       } catch(e) {sendResponse({ok:false,error:e.message});}
@@ -170,7 +174,17 @@ function handleStudioMessageInner(msg, sender, sendResponse) {
     (async()=>{try{
       const origin=new URL(sender.tab.url || '');
       if(origin.protocol!=='https:' || !['labs.google','flow.google','flow.google.com'].includes(origin.hostname)) throw new Error('Invalid Flow sender.');
-      if(msg.type==='rememberFlowOutput'){await flowDownloads.remember({...msg,tabId:sender.tab.id});sendResponse({ok:true});}
+      if(msg.type==='rememberFlowOutput'){
+        await flowDownloads.remember({...msg,tabId:sender.tab.id});
+        if(msg.editPath){
+          const path='projects/'+msg.projectId+'/assets/flow-identity_'+msg.outputPath.split('/').pop()+'.json';
+          const existing=await Companion.exists(path)?JSON.parse(await Companion.text(path)):null;
+          if(existing?.editPath && existing.editPath!==msg.editPath)throw new Error('The saved task belongs to another Flow clip. Recovery identity was retained.');
+          const {workflowExecutor}=await chrome.storage.local.get('workflowExecutor');
+          await Companion.write(path,JSON.stringify({project:msg.projectId,task:msg.outputPath,kind:msg.kind,editPath:msg.editPath,assetId:msg.editPath.split('/').pop(),profileId:workflowExecutor,recorded:existing?.recorded || new Date().toISOString()}));
+        }
+        sendResponse({ok:true});
+      }
       else if(msg.type==='beginFlowDownload')sendResponse({ok:true,...await nativeVisualDownloads.begin(msg)});
       else if(msg.type==='collectFlowDownload')sendResponse({ok:true,...await nativeVisualDownloads.collect(msg)});
       else {const localPath=await flowDownloads.download(msg);sendResponse({ok:true,localPath});}
@@ -202,7 +216,7 @@ function handleStudioMessageInner(msg, sender, sendResponse) {
 // Content callbacks are fenced to the command that launched them. Late callbacks
 // from a previous profile/run cannot borrow a replacement run's lease.
 function handleStudioMessage(msg,sender,sendResponse) {
-  const writes=new Set(['beginFlowDownload','collectFlowDownload','downloadFlowOutput','storeAsset','storeTextResponse','saveAudioVersionMarker','audioEditorDiagnostic','collectAudioDownload','trustedClick','trustedType']);
+  const writes=new Set(['rememberFlowOutput','beginFlowDownload','collectFlowDownload','downloadFlowOutput','storeAsset','storeTextResponse','saveAudioVersionMarker','audioEditorDiagnostic','collectAudioDownload','trustedClick','trustedType']);
   if(sender.tab && writes.has(msg.type) && msg.projectId) {
     (async()=>{
       try {

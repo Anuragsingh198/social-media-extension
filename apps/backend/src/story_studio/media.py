@@ -4,6 +4,7 @@ import math
 import re
 import secrets
 import shutil
+import time
 
 from .storage import ServiceError, valid_id
 
@@ -15,6 +16,9 @@ def js_round(number):
 class Media:
     def __init__(self, files):
         self.files = files
+        self._health_error=None
+        self._health_cache=None
+        self._health_lock=asyncio.Lock()
 
     async def run(self, command, args, cwd=None):
         process = await asyncio.create_subprocess_exec(command, *map(str, args), cwd=cwd or self.files.root,
@@ -38,12 +42,21 @@ class Media:
         return {"duration": duration, "streams": [s.get("codec_type") for s in data.get("streams", [])]}
 
     async def health(self):
-        try:
-            await self.run("ffmpeg", ["-version"])
-            await self.run("ffprobe", ["-version"])
-            return True
-        except (OSError, ServiceError):
-            return False
+        cached=self._health_cache
+        if cached and time.monotonic()<cached[0]:return cached[1]
+        async with self._health_lock:
+            cached=self._health_cache
+            if cached and time.monotonic()<cached[0]:return cached[1]
+            try:
+                await asyncio.wait_for(self.run('ffmpeg',['-version']),5)
+                await asyncio.wait_for(self.run('ffprobe',['-version']),5)
+                available=True;self._health_error=None
+            except TimeoutError:
+                available=False;self._health_error='FFmpeg availability check timed out. Retry shortly.'
+            except (OSError,ServiceError):
+                available=False;self._health_error=None
+            self._health_cache=(time.monotonic()+(30 if available else 5),available)
+            return available
 
     async def normalize(self, project, file, write):
         if not valid_id(project) or not isinstance(file, str) or not re.fullmatch(r"audio/[a-zA-Z0-9_-]+\.(mp3|wav|m4a|ogg|webm)", file, re.I):

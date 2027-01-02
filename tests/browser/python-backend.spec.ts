@@ -11,7 +11,7 @@ test('React resumes a protected completed project through the real FastAPI HTTP 
     await expect(page.locator('#mediaStatus')).toContainText('Complete · projects/');
     await expect(page.getByRole('progressbar',{name:'Narration',exact:true})).toHaveAttribute('aria-valuenow','1');
     expect(project.errors).toEqual([]);
-  } finally {await project.cleanup();}
+  } catch(error){console.log('Synthetic workflow diagnostic',await project.debugState());throw error;} finally {await project.cleanup();}
 });
 
 
@@ -97,6 +97,32 @@ test('scene recovery saves settings in FastAPI and exposes the versioned master 
   await page.getByRole('button',{name:'Load prompt history',exact:true}).click();
   await page.getByLabel('Generation template').selectOption('scene-prompt-refinement.md');
   await expect(page.getByLabel('Versioned prompt content')).toContainText('FORMAT');
+  const state=await project.readState();expect(state.audio).toEqual(project.state.audio);expect(state.video).toEqual(project.state.video);expect(project.errors).toEqual([]);
+ }finally{await project.cleanup();}
+});
+
+test('a fresh browser story response automatically advances through saved scenes and final completion',async({page})=>{
+ const project=await studio(page,{pythonBackend:true,generateStory:true});
+ try{
+  await page.locator('#btnRunAll').click();
+  await expect(page.locator('#studioLog')).toContainText('Production complete.',{timeout:25000});
+  const state=await project.readState();expect(state.operations.story).toBe('done');expect(state.operations.scenes).toBe('done');
+  expect(state.audio).toEqual(project.state.audio);expect(state.video).toEqual(project.state.video);expect(state.status).toBe('complete');expect(project.errors).toEqual([]);
+ }finally{await project.cleanup();}
+});
+
+test('profiles register through the real backend and preserve media while routing is configured',async({page})=>{
+ const project=await studio(page,{pythonBackend:true});
+ try{
+  await page.getByRole('tab',{name:'Profiles',exact:true}).click();await page.getByRole('button',{name:'Register / refresh this profile',exact:true}).click();
+  await expect(page.getByLabel('Profile name',{exact:true})).toBeVisible();
+  await page.getByLabel('Profile name',{exact:true}).fill('Narration Chrome');
+  await page.getByLabel('ElevenLabs',{exact:true}).check();await page.getByRole('button',{name:'Save profile preferences',exact:true}).click();
+  await expect(page.getByRole('status').filter({hasText:'Profile preferences saved.'})).toBeVisible();
+  await page.getByLabel('Coordinate profiles for this project').check();await page.getByRole('button',{name:'Save project routing',exact:true}).click();
+  await expect(page.getByRole('status').filter({hasText:'Profile preferences saved.'})).toBeVisible();
+  const data=await page.evaluate(async()=> (globalThis as any).Companion.post('/v1/profiles/list',{project:'legacy-project'}));
+  expect(data.routing.enabled).toBe(true);expect(data.profiles[0].name).toBe('Narration Chrome');expect(data.profiles[0].authorized).toBe(true);expect(JSON.stringify(data)).not.toContain('profileProof');
   const state=await project.readState();expect(state.audio).toEqual(project.state.audio);expect(state.video).toEqual(project.state.video);expect(project.errors).toEqual([]);
  }finally{await project.cleanup();}
 });

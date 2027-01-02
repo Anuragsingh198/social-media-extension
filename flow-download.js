@@ -8,6 +8,7 @@ globalThis.FlowDownloads=(()=>{
     async function remember(item){validate(item);if(item.editPath && !validEditPath(item.editPath))throw new Error('Invalid saved Flow editor identity.');if(!allowed(item.url)&&!/^blob:https:\/\/(labs\.google|flow\.google|flow\.google\.com)\//.test(item.url||''))throw new Error('Unsupported Flow media URL. Use the matching clip’s Download control and import it in Recovery.');
       const project='recovery:'+item.projectId;
       const previous=(await store.list(project)).find(v=>v.index===item.outputPath&&v.kind===item.kind);
+      if(previous?.editPath && item.editPath && previous.editPath!==item.editPath)throw new Error('Conflicting Flow clip identities. Existing recovery receipt was retained.');
       if(previous?.blob) return; // Preserve downloaded bytes even if a later callback repeats.
       await store.put({...previous,project,index:item.outputPath,kind:item.kind,remoteUrl:item.url,created:previous?.created || Date.now(),
         prompt:item.prompt || previous?.prompt || null,tabId:item.tabId ?? previous?.tabId ?? null,editPath:item.editPath || previous?.editPath || null});

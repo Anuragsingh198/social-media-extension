@@ -59,7 +59,7 @@ async function ensureAudio(chunk) {
   }
   await boundary();
   const base=assetBase(chunk.id);
-  entry=currentState.audio[chunk.id]={status:'inflight',base};
+  entry=currentState.audio[chunk.id]={status:'inflight',base,projectId:currentState.id,platform:'elevenlabs',retryCount:(currentState.attempts?.[chunk.id] || 1)-1,phase:'generating',created:new Date().toISOString(),profileId:currentState.activeProfile?.id};
   await checkpoint('Generating audio '+chunk.id+'.');
   if(getControl()!=='run') {
     delete currentState.audio[chunk.id];await boundary();
@@ -90,7 +90,7 @@ async function ensureAudio(chunk) {
     file=result.localPath.slice(projectRoot(currentState.id).length);
   }
   const info=await normalizeAudio(file);
-  Object.assign(entry,{status:'done',file:info.file,original:file,duration:info.duration});
+  Object.assign(entry,{status:'done',phase:'completed',updated:new Date().toISOString(),file:info.file,original:file,duration:info.duration});
   await checkpoint('Saved '+chunk.id+' ('+info.duration.toFixed(2)+'s).');
   return entry;
 }
@@ -121,12 +121,14 @@ async function ensureVisual(id,kind,prompt,displayDuration) {
       .find(f=>f.path.startsWith(pathFor(folder+'/'+base+'.')) && f.size>0);
     let found=await findSaved();
     if(!found) {
-      const recovered=await chrome.runtime.sendMessage({type:'recoverStagedAsset',projectId:currentState.id,
-        outputPath:folder+'/'+base,kind,prompt});
+      let recovered;
+      try {recovered=await chrome.runtime.sendMessage({type:'recoverStagedAsset',projectId:currentState.id,
+        outputPath:folder+'/'+base,kind,prompt});}catch(error){entry.recoveryRequired=true;entry.error=error.message;await checkpoint('Download recovery deferred for '+id+'.');throw error;}
       if(recovered?.errorCode==='FLOW_CONTENT_BLOCKED'){
         Object.assign(entry,{status:'blocked',errorCode:recovered.errorCode,error:recovered.error});
         await checkpoint('Flow blocked '+id+'. Review its provider notice before continuing.');await journal();
       }
+      if(recovered?.ok===false && recovered.errorCode!=='FLOW_CONTENT_BLOCKED'){entry.recoveryRequired=true;entry.error=recovered.error;await checkpoint('Existing Flow output needs transfer recovery for '+id+'.');}
       if(recovered?.ok===false) throw new Error(recovered.error || 'Could not recover staged '+kind+' for '+id+'.');
       found=await findSaved();
     }
@@ -137,7 +139,7 @@ async function ensureVisual(id,kind,prompt,displayDuration) {
       entry=currentState.video[id]={...entry,status:'done',base:entry.base || assetBase(id),file,kind,
         ...(info?{duration:info.duration}:{}),
         ...(Number.isFinite(entry.displayDuration)?{displayDuration:entry.displayDuration}:{})};
-      delete entry.error;delete entry.errorCode;delete entry.failureCategory;
+      delete entry.error;delete entry.errorCode;delete entry.failureCategory;delete entry.recoveryRequired;
       await checkpoint('Recovered '+id+'.');await journal();return entry;
     }
     throw new Error(id+' may already have been submitted. Check Flow and reset this item to retry.');
@@ -145,17 +147,29 @@ async function ensureVisual(id,kind,prompt,displayDuration) {
   await boundary();
   await prepareFlowVisual(kind);
   const base=assetBase(id);
-  entry=currentState.video[id]={...entry,status:'inflight',base,kind,prompt,originalPrompt:entry?.originalPrompt || prompt,
+  const identity=id.match(/^(.*)_shot_(\d+)(?:_part_(\d+))?$/);
+  entry=currentState.video[id]={...entry,status:'inflight',base,kind,projectId:currentState.id,platform:'flow',retryCount:(currentState.attempts?.[id] || 1)-1,
+    ...(identity?{sceneId:identity[1],shotId:identity[1]+'_shot_'+identity[2],partId:Number(identity[3]||1)}:{}),phase:'generating',created:entry?.created || new Date().toISOString(),profileId:currentState.activeProfile?.id,prompt,originalPrompt:entry?.originalPrompt || prompt,
     error:undefined,errorCode:undefined,failureCategory:undefined,repairError:undefined,
     ...(kind==='image' && Number.isFinite(displayDuration)?{displayDuration}:{})};
   await checkpoint('Generating '+kind+' '+id+'.');
   if(getControl()==='stop') {delete currentState.video[id];await checkpoint('Stopped before submitting '+id+'.');await boundary();}
-  const result=await generateVisual({type:kind,
+  let result=await generateVisual({type:kind,
     outputPath:folder+'/'+base,projectId:currentState.id,prompt},
     {stallTimeout:120,maxWait:600,settle:4,minSize:250});
+  if(!result.success && result.outputConfirmed){
+    for(let recovery=0;recovery<3 && getControl()==='run';recovery++){
+      try{
+        const recovered=await chrome.runtime.sendMessage({type:'recoverStagedAsset',projectId:currentState.id,outputPath:folder+'/'+base,kind,prompt});
+        if(recovered?.ok && recovered.localPath){result={success:true};break;}
+        if(recovered?.errorCode==='FLOW_CONTENT_BLOCKED'){result={...result,errorCode:recovered.errorCode,error:recovered.error};break;}
+      }catch(error){entry.recoveryError=error.message;}
+      await checkpoint('Retrying only the existing '+kind+' transfer for '+id+' ('+(recovery+1)+'/3).');
+    }
+  }
   if(!result.success) {
     const code=result.errorCode,reason=result.error || 'Flow did not complete '+id+'.';
-    Object.assign(entry,{error:reason,errorCode:code,failureCategory:result.failureCategory});
+    Object.assign(entry,{recoveryRequired:!!result.outputConfirmed || code==='FLOW_RECEIPT_TIMEOUT',error:reason,errorCode:code,failureCategory:result.failureCategory});
     if(code==='FLOW_CONTENT_BLOCKED' || code==='FLOW_INVALID_PROMPT' || code==='FLOW_PROMPT_REJECTED'){
       entry.status=code==='FLOW_CONTENT_BLOCKED'?'blocked':code==='FLOW_PROMPT_REJECTED'?'manual-review':'rejected';
       await checkpoint('Flow '+entry.status+' '+id+'.');await journal();
@@ -164,7 +178,7 @@ async function ensureVisual(id,kind,prompt,displayDuration) {
     if(result.submitted===false) {
       delete currentState.video[id];await checkpoint('Flow stopped before submitting '+id+'.');
     } else {await checkpoint('Flow needs recovery for '+id+'.');await journal();}
-    throw new Error(reason);
+    const failure=new Error(reason);failure.code=code;throw failure;
   }
   const files=await Companion.list('projects/'+currentState.id);
   const found=files.find(f=>f.path.startsWith(pathFor(folder+'/'+(entry.base || assetBase(id))+'.')) && f.size>0);
@@ -175,8 +189,8 @@ async function ensureVisual(id,kind,prompt,displayDuration) {
     if(!info.streams.includes('video')) throw new Error('Saved file is not a video: '+file);
     entry.duration=info.duration;
   }
-  Object.assign(entry,{status:'done',file});
-  delete entry.error;delete entry.errorCode;delete entry.failureCategory;
+  Object.assign(entry,{status:'done',phase:'completed',updated:new Date().toISOString(),file});
+  delete entry.error;delete entry.errorCode;delete entry.failureCategory;delete entry.recoveryRequired;
   await checkpoint('Saved '+kind+' '+id+'.');await journal();
   return entry;
 }

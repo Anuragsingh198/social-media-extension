@@ -41,3 +41,11 @@ test('an interrupted companion response is identified without resubmitting the r
   vm.runInContext(fs.readFileSync('companion-client.js','utf8'),context);
   await assert.rejects(context.Companion.post('/v1/workflow/status',{project:'project-1'}),/companion response ended/);assert.equal(calls,1);
 });
+
+test('a timed-out companion call reports an uncertain receipt and never resubmits',async()=>{
+ let calls=0,timeout;
+ const context=vm.createContext({URL,Blob,AbortSignal:{timeout:ms=>{timeout=ms;return {};}},chrome:{storage:{local:{get:async()=>({companionToken:'local-token'})},session:{get:async()=>({})}}},fetch:async()=>{calls++;const error=new Error('Timed out');error.name='TimeoutError';throw error;}});
+ vm.runInContext(fs.readFileSync('companion-client.js','utf8'),context);
+ await assert.rejects(context.Companion.post('/v1/workflow/complete',{project:'p'}),/verify its saved receipt/);
+ assert.equal(calls,1);assert.equal(timeout,45000);
+});

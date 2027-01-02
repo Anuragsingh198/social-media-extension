@@ -23,11 +23,13 @@ globalThis.Companion = (() => {
     const {projectAccessSessions={},projectLeases={}}=await sessionData();
     // Each panel sends only its own lease. The worker uses the shared copy to save Flow outputs.
     const projectLease=isPanel?panelLeases.get(project):projectLeases[project];
+    const timeout=/^\/v1\/(?:claude|tts)$/.test(route)?660000:options.method==='PUT' || route.includes('/storage/cloud-file')?120000:45000;
+    const signal=options.signal || (typeof AbortSignal!=='undefined'?AbortSignal.timeout(timeout):undefined);
     let response;
-    try {response=await fetch(base+route,{...fetchOptions,headers:{...options.headers,'X-Flow-Token':companionToken,
+    try {response=await fetch(base+route,{...fetchOptions,signal,headers:{...options.headers,'X-Flow-Token':companionToken,
       ...(projectAccessSessions[project]?{'X-Project-Session':projectAccessSessions[project]}:{}),
       ...(projectLease?{'X-Project-Lease':projectLease}:{})}});}
-    catch {throw new Error('Local companion could not be reached. Check that it is running, reconnect, and resume. Generated media staged in this profile is retained.');}
+    catch(error) {if(['TimeoutError','AbortError'].includes(error?.name))throw new Error('The companion request timed out. Resume to verify its saved receipt; do not regenerate an uncertain task.');throw new Error('Local companion could not be reached. Check that it is running, reconnect, and resume. Generated media staged in this profile is retained.');}
     if(response.headers.get('X-Flow-Studio-Protocol')!=='4')
       throw new Error('The running companion is outdated. Pause the project, restart the companion, then reconnect.');
     if(!response.ok) {
@@ -41,7 +43,9 @@ globalThis.Companion = (() => {
   const json=async(route,options)=> {
     const result=await readBody(await request(route,options),'json');
     if(result.cloudJob) {
+      const until=Date.now()+1800000;
       for(;;) {
+        if(Date.now()>until)throw new Error('Cloud synchronization is still pending. Its durable job is retained; check cloud status before resuming generation.');
         const job=await readBody(await request('/v1/cloud/jobs/'+encodeURIComponent(result.cloudJob),{project:result.cloudProject}),'json');
         if(job.status==='complete') break;
         if(['failed','interrupted'].includes(job.status)) {

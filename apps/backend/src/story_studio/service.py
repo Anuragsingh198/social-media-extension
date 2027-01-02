@@ -35,6 +35,8 @@ class CompanionService:
         self.context = ProjectContext(self)
         self.cloud = CloudSync(self)
         self.workflows = Workflows(self)
+        from .profiles import Profiles
+        self.profiles=Profiles(self)
         self.runtime_lock = RuntimeLock(self.files.contained(["config", "python-runtime.lock"]))
 
     def initialize(self):
@@ -71,7 +73,7 @@ class CompanionService:
     def write(self, project, lease, relative, data):
         # This synchronous atomic write has no await between lease validation and commit.
         self.access.check_write(project, lease)
-        if relative in (f'projects/{project}/assets/prompt-registry.json', f'projects/{project}/assets/scene-refinements.json'):
+        if relative in (f'projects/{project}/assets/prompt-registry.json', f'projects/{project}/assets/scene-refinements.json',f'projects/{project}/assets/profile-routing.json',f'projects/{project}/assets/profile-history.json'):
             raise ServiceError('Use prompt history controls to preserve immutable versions.', 409)
         if relative == f"projects/{project}/project-state.json":
             self.cloud.writable(project)

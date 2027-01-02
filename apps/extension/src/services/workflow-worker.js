@@ -12,17 +12,36 @@ globalThis.StudioWorkflowWorker = (() => {
     })();
     return identity;
   }
+  let profileBeatAt=0;
+  let installationIdentity;
+  async function profileIdentity(){
+    if(installationIdentity)return installationIdentity;
+    installationIdentity=(async()=>{
+    const id=await executorId(),stored=await chrome.storage.local.get('profileProof');
+    const proof=stored.profileProof || crypto.randomUUID()+crypto.randomUUID();
+    if(!stored.profileProof)await chrome.storage.local.set({profileProof:proof});return {id,proof};})();
+    return installationIdentity;
+  }
+  async function profileHeartbeat(force=false,knownHealth=null){
+    if(!force && Date.now()-profileBeatAt<12000)return;
+    const health=knownHealth || await Companion.json('/v1/health');if(!health.profileManagement)return;
+    const identity=await profileIdentity(),tabs=await chrome.tabs.query({});
+    const available=Object.fromEntries(['claude','chatgpt','flow','elevenlabs','gemini'].map(site=>[site,tabs.filter(tab=>StudioBrowser.matchesSite(tab.url || tab.pendingUrl,site)).length]));
+    const {projectAccessSessions={}}=await chrome.storage.session.get('projectAccessSessions');
+    const projects=Object.entries(projectAccessSessions).map(([id,session])=>({id,session}));
+    await Companion.post('/v1/profiles/heartbeat',{...identity,available,projects});profileBeatAt=Date.now();
+  }
   const localChrome={...chrome,tabs:{...chrome.tabs,sendMessage:(id,message)=>chrome.tabs.sendMessage(id,{...message,workflowCommand:active?.command})},runtime:{...chrome.runtime,sendMessage:message=>
     new Promise((resolve,reject)=>{
       try {
         if(!handleStudioMessage({...message,workflowCommand:active?.command},{id:chrome.runtime.id},resolve)) reject(new Error('Unsupported worker operation.'));
       } catch(e) {reject(e);}
     })}};
-  const browser=StudioBrowser.create({chrome,log:text=>{if(active) {active.message=text;active.state?.logs.push(new Date().toISOString()+' '+text);}},canRun:()=>active?.control==='run',getCommand:()=>active?.command});
+  const browser=StudioBrowser.create({chrome,log:text=>{if(active) {active.message=text;active.state?.logs.push(new Date().toISOString()+' '+text);}},canRun:()=>active?.control==='run',getCommand:()=>active?.command,requireExistingTabs:()=>!!active?.coordinated,recoverVisual:message=>localChrome.runtime.sendMessage(message),onPhase:(item,phase)=>{if(active){active.phase=phase;const entry=Object.values(active.state?.video || {}).find(v=>v.base===item.outputPath.split('/').pop());if(entry)entry.phase=phase;}}});
   const post=(action,project,extra={})=>Companion.post('/v1/workflow/'+action,{project,...extra});
   async function perform(project,executor,delivery) {
     const command=delivery.command;
-    active={project,command:command.id,control:'run'};
+    active={project,command:command.id,control:'run',coordinated:delivery.coordinated};
     let state,health,timer,renewing=false;
     const boundary=async()=>{if(active.control!=='run') throw new Error('Workflow '+active.control+'.');};
     const checkpoint=async message=>{
@@ -36,7 +55,8 @@ globalThis.StudioWorkflowWorker = (() => {
       if(renewing) return;
       renewing=true;
       try {
-        const result=await post('heartbeat',project,{executor,command:command.id,message:active.message});
+        await profileHeartbeat(false,health);
+        const result=await post('heartbeat',project,{executor,command:command.id,message:active.message,phase:active.phase});
         if(result.status!=='running') {
           active.control=result.status==='pausing'?'pause':'stop';
           // Pause waits for an already submitted operation; Stop/handoff interrupt waits.
@@ -51,6 +71,8 @@ globalThis.StudioWorkflowWorker = (() => {
       await Companion.setLease(project,delivery.lease);
       state=JSON.parse(await Companion.text('projects/'+project+'/project-state.json'));
       health=await Companion.json('/v1/health');active.state=state;
+      if(health.profileManagement){state.activeProfile={id:executor,stage:command.stage};state.profileOwners=state.profileOwners || {};
+        state.profileOwners[command.stage.kind+':'+(command.stage.item || '')]=executor;await checkpoint('Assigned '+command.stage.kind+' to profile '+executor+'.');}
       active.beat=beat;
       timer=setInterval(()=>beat().catch(()=>{}),interval);
       const stageCompanion={...Companion,post:async(route,data)=>{
@@ -80,7 +102,7 @@ globalThis.StudioWorkflowWorker = (() => {
       receipt={executor,command:command.id,ok:true,result};
     } catch(e) {
       if(state && active?.control==='run' && !active.fenced) await checkpoint('Browser stage failed ('+command.stage.kind+'): '+e.message).catch(()=>{});
-      receipt={executor,command:command.id,ok:false,error:e.message};
+      receipt={executor,command:command.id,ok:false,error:e.message,errorCode:e.code || (e.status===429?'RATE_LIMIT':[401,403].includes(e.status)?'AUTH_REQUIRED':undefined)};
     }
     finally {
       clearInterval(timer);
@@ -100,6 +122,7 @@ globalThis.StudioWorkflowWorker = (() => {
       const health=await Companion.json('/v1/health');
       if(!health.backendWorkflows) return;
       const executor=await executorId();
+      if(health.profileManagement)await profileHeartbeat(false,health);
       const {projectAccessSessions={}}=await chrome.storage.session.get('projectAccessSessions');
       const {activeCompanionProject}=await chrome.storage.local.get('activeCompanionProject');
       const ids=[...new Set([...Object.keys(projectAccessSessions),activeCompanionProject?.id].filter(Boolean))];
@@ -123,6 +146,8 @@ globalThis.StudioWorkflowWorker = (() => {
   chrome.runtime.onStartup.addListener(()=>wake().catch(()=>{}));
   chrome.runtime.onMessage.addListener((message,sender,respond)=>{
     if(sender.tab || sender.id!==chrome.runtime.id) return;
+    if(message.type==='profileHeartbeat'){profileHeartbeat(true).then(()=>executorId()).then(id=>respond({id}),e=>respond({error:e.message}));return true;}
+    if(message.type==='profileAvailabilityResolved'){(async()=>{const identity=await profileIdentity();return Companion.post('/v1/profiles/acknowledge',{...identity,project:message.project,platform:message.platform});})().then(respond,e=>respond({error:e.message}));return true;}
     if(message.type==='workflowWake' || message.type==='workflowExecutor') {
       wake().then(respond,e=>respond({error:e.message}));return true;
     }
@@ -130,5 +155,5 @@ globalThis.StudioWorkflowWorker = (() => {
   // The fast timer exists only during an assigned run. The alarm restores dispatch
   // after worker suspension without keeping an idle worker alive indefinitely.
   wake().catch(()=>{});
-  return {pump,wake,executorId};
+  return {pump,wake,executorId,profileHeartbeat};
 })();

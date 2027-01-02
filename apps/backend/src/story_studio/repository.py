@@ -12,8 +12,8 @@ from datetime import datetime, timezone
 from .storage import ServiceError, atomic, valid_id
 
 IMPORTER_VERSION = 1
-SCHEMA_VERSION = 3
-DATABASE_FILES = frozenset({"config/state.sqlite3", "config/state.sqlite3-wal", "config/state.sqlite3-shm", "config/python-runtime.lock", "config/state.before-workflows.sqlite3", "config/state.before-cloud.sqlite3"})
+SCHEMA_VERSION = 4
+DATABASE_FILES = frozenset({"config/state.sqlite3", "config/state.sqlite3-wal", "config/state.sqlite3-shm", "config/python-runtime.lock", "config/state.before-workflows.sqlite3", "config/state.before-cloud.sqlite3", "config/state.before-profiles.sqlite3"})
 
 
 def digest(data):
@@ -65,6 +65,12 @@ class SqliteRepository:
                     self.connection.backup(backup)
                 os.chmod(backup_path, 0o600)
             self.connection.executescript((Path(__file__).parent / "migrations/003_cloud.sql").read_text())
+        if version < 4:
+            backup_path=self.path.with_name('state.before-profiles.sqlite3')
+            if not backup_path.exists():
+                with sqlite3.connect(backup_path) as backup:self.connection.backup(backup)
+                os.chmod(backup_path,0o600)
+            self.connection.executescript((Path(__file__).parent/'migrations/004_profiles.sql').read_text())
         return self
 
     def close(self):

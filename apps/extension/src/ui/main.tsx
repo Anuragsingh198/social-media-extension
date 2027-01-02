@@ -1,6 +1,7 @@
 import {Component,useEffect,useState,type ReactNode} from 'react';
 import {createRoot} from 'react-dom/client';
 import {Guide} from './features/guide';
+import {Profiles} from './features/profiles';
 import {ProjectContext} from './features/project-context';
 import {Storage} from './features/storage';
 import {SceneRecovery} from './features/scene-recovery';
@@ -28,9 +29,9 @@ function App() {
       <span className="rounded-full border border-slate-700 px-2 py-1 text-[10px] text-slate-400">STORY WORKSPACE</span>
     </header>
     <div className="workspace-navigation" role="tablist" aria-label="Workspace tabs">
-      {[{label:'CREATE',items:[['studio','Studio'],['sceneRecovery','Scene Recovery']]},{label:'PROJECT & MEDIA',items:[['projectContext','Project Context'],['cloudStorage','Cloud Storage'],['localStorage','Local Storage']]},{label:'TOOLS & HELP',items:[['prompts','Prompt History'],['guide','How to Use']]}].map(group=><div className="nav-group" key={group.label}><p className="eyebrow">{group.label}</p><div className="row">{group.items.map(([id,label])=><button key={id} role="tab" aria-selected={tab===id} onClick={()=>setTab(id)}>{label}</button>)}</div></div>)}
+      {[{label:'CREATE',items:[['studio','Studio'],['sceneRecovery','Scene Recovery'],['profiles','Profiles']]},{label:'PROJECT & MEDIA',items:[['projectContext','Project Context'],['cloudStorage','Cloud Storage'],['localStorage','Local Storage']]},{label:'TOOLS & HELP',items:[['prompts','Prompt History'],['guide','How to Use']]}].map(group=><div className="nav-group" key={group.label}><p className="eyebrow">{group.label}</p><div className="row">{group.items.map(([id,label])=><button key={id} role="tab" aria-selected={tab===id} onClick={()=>setTab(id)}>{label}</button>)}</div></div>)}
     </div><div className="workspace-toolbar"><span>One story. Saved progress. Connected media.</span><button disabled={boot!=='ready'} onClick={syncAll}>Sync All</button></div>{syncStatus&&<p role="status" className="info-banner">{syncStatus}</p>}
-    {tab==='projectContext'&&<ProjectContext/>}{tab==='guide'&&<Guide/>}{tab==='cloudStorage'&&<Storage location="cloud"/>}{tab==='localStorage'&&<Storage location="local"/>}
+    {tab==='profiles'&&<Profiles/>}{tab==='projectContext'&&<ProjectContext/>}{tab==='guide'&&<Guide/>}{tab==='cloudStorage'&&<Storage location="cloud"/>}{tab==='localStorage'&&<Storage location="local"/>}
     {tab==='prompts'&&<Prompts/>}{tab==='sceneRecovery'&&<SceneRecovery/>}
     <div hidden={tab!=='studio'}>
     <nav aria-label="Studio navigation" className="sticky top-0 z-10 mb-4 flex gap-1 overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/95 p-1 backdrop-blur">

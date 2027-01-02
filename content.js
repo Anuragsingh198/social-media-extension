@@ -4,8 +4,8 @@
     ...(workflowProject?{projectId:message.projectId || workflowProject}:{}),
     ...(workflowCommand?{workflowCommand}:{})});
 
-  if (window.__storyStudioFlowVersion===7) return;
-  window.__storyStudioFlowVersion=7;
+  if (window.__storyStudioFlowVersion) return;
+  window.__storyStudioFlowVersion=8;
 
   let running = false;
   let stopRequested = false;
@@ -196,7 +196,7 @@
     return /(?:we noticed|we've noticed|we’ve noticed) (?:some )?unusual activity/i.test(text);
   }
   function activityWarningError() {
-    return new Error('Flow reported unusual activity. Automation stopped. Review the warning and Flow Help Center before continuing.');
+    const error=new Error('Flow reported unusual activity. Automation stopped. Review the warning and Flow Help Center before continuing.');error.code='ACCOUNT_RESTRICTED';return error;
   }
 
   function flowBlockedCount() {
@@ -273,7 +273,7 @@
     const candidates=[...root.querySelectorAll('button,[role="button"],a[download]')].filter(isVisible);
     const labels=el=>[el.getAttribute('aria-label'),el.getAttribute('title'),el.innerText,
       ...(el.getAttribute('aria-labelledby') || '').split(/\s+/).map(id=>document.getElementById(id)?.textContent)].filter(Boolean).map(text=>text.trim());
-    const named=candidates.filter(el=>labels(el).some(text=>/^(download|download media|download video)$/i.test(text)));
+    const named=candidates.filter(el=>labels(el).some(text=>/^(download|download media|download video|download clip)$/i.test(text)));
     const preferred=named.filter(el=>labels(el).some(text=>/^download media$/i.test(text)));
     const pool=preferred.length?preferred:named;
     return pool.length===1?pool[0]:null;
@@ -290,8 +290,44 @@
       !el.closest('textarea,input,[contenteditable="true"]')&&
       [el.innerText,el.textContent].some(text=>promptComparable(text)===expected));
   }
+  function flowMatchingLink(item,mediaElement) {
+    const links=[...document.querySelectorAll('a[href]')].filter(link=>isVisible(link)&&flowEditPath(link.href));
+    if(item.editPath){const exact=links.filter(link=>flowEditPath(link.href)===item.editPath);return exact[0] || null;}
+    const live=mediaElement?.isConnected && srcOf(mediaElement)===item.url?mediaElement:
+      [...document.querySelectorAll('video,img')].find(el=>srcOf(el)===item.url);
+    const own=live?.closest('a[href]');if(own && flowEditPath(own.href))return own;
+    const expected=promptComparable(item.prompt);
+    if(expected.length<40)return null;
+    const matching=links.filter(link=>[...link.querySelectorAll('p,span,div,[role="paragraph"]')].some(el=>
+      !el.closest('[contenteditable="true"],textarea') && [el.innerText,el.textContent].some(text=>promptComparable(text)===expected)));
+    const paths=new Set(matching.map(link=>flowEditPath(link.href)));
+    return paths.size===1?matching[0]:null;
+  }
+  async function openMatchingFlow(item,mediaElement) {
+    const originalLink=mediaElement && srcOf(mediaElement)===item.url?mediaElement.closest('a[href]'):null;
+    const originalPath=originalLink?flowEditPath(originalLink.href):null;
+    if(!item.editPath && originalPath){
+      item={...item,editPath:originalPath};
+      const receipt=await sendWorker({type:'rememberFlowOutput',...item});
+      if(!receipt?.ok)throw new Error(receipt?.error || 'Could not save the generated clip identity.');
+    }
+    for(let attempt=0;attempt<30;attempt++){
+      if(stopRequested)throw new Error('Stopped while locating the saved clip.');
+      if(flowEditorMatches(item))return item;
+      const link=flowMatchingLink(item,mediaElement);
+      if(link){
+        const editPath=flowEditPath(link.href);item={...item,editPath};
+        const receipt=await sendWorker({type:'rememberFlowOutput',...item,editPath});
+        if(!receipt?.ok)throw new Error(receipt?.error || 'Could not save the exact clip identity.');
+        await moveAndClick(link);
+      }
+      await sleep(500);
+    }
+    return item;
+  }
   async function nativeFlowDownload(item,mediaElement) {
     if(item.kind!=='video') throw new Error('Use the matching image download in Flow and import it in Recovery.');
+    item=await openMatchingFlow(item,mediaElement);
     let download;
     if(flowEditorMatches(item) && flowBlockedCount()>0){const error=new Error(flowBlockedReason);error.code='FLOW_CONTENT_BLOCKED';throw error;}
     if(flowEditorMatches(item)) download=flowDownloadButton(document);
@@ -311,7 +347,7 @@
       await moveAndClick(link || mediaElement);
       for(let attempt=0;attempt<20&&!download;attempt++){
         await sleep(200);
-        if(!expectedPath && flowEditPath() && flowEditPath()!==before)expectedPath=flowEditPath();
+        // Without a saved link identity, require the exact submitted prompt in the editor.
         if(flowEditorMatches({...item,...(expectedPath?{editPath:expectedPath}:{})})){
           download=flowDownloadButton(document);
           if(download && expectedPath)item={...item,editPath:expectedPath};
@@ -331,7 +367,7 @@
       for(let attempt=0;attempt<15;attempt++){
         await sleep(150);
         const originals=[...document.querySelectorAll('[role="menuitem"],[role="option"],button,span')]
-          .filter(el=>isVisible(el)&&/^\d+p\s*original size$/i.test((el.innerText || el.textContent || '').replace(/\s+/g,' ').trim()));
+          .filter(el=>isVisible(el)&&/^(?:\d+p\s*)?original(?:\s+size)?(?:\s+\d+p)?$/i.test((el.innerText || el.textContent || '').replace(/\s+/g,' ').trim()));
         if(originals.length){await moveAndClick(originals[0].closest('[role="menuitem"],[role="option"],button') || originals[0]);break;}
       }
     }
@@ -350,7 +386,7 @@
     const item={url,kind,outputPath,projectId,prompt};
     const remembered=await sendWorker({type:'rememberFlowOutput',...item});
     if(!remembered?.ok) throw new Error(remembered?.error || 'Could not preserve the generated output reference.');
-    report('Downloading generated '+kind+'...');
+    report('Downloading generated '+kind+'...',{outputConfirmed:true,phase:'downloading'});
     if(kind==='video') return nativeFlowDownload(item,mediaElement);
     let workerError;
     if(url.startsWith('https:')) {
@@ -420,7 +456,7 @@
   // ---------- Generate one Story Studio visual ----------
   async function generateStudioVisual(item,opts) {
     running=true;stopRequested=false;
-    let submitted=false;
+    let submitted=false,outputConfirmed=false;
     try {
       await selectMediaMode(item.type);
       if(stopRequested) throw new Error('Stopped before generation.');
@@ -443,17 +479,18 @@
       const blockedBefore=flowBlockedCount(),errorsBefore=flowErrorNotices();
       submitted=true;
       await moveAndClick(btn);
-      report('Clicked Generate for '+item.outputPath+', waiting...');
+      report('Clicked Generate for '+item.outputPath+', waiting...',{phase:'generating'});
       const result=await waitForMedia(seen,{...opts,blockedBefore,errorsBefore},item.type);
       if(result.status==='stopped') throw new Error('Generation stopped.');
       if(result.status==='blocked'){const error=new Error(result.reason);error.code='FLOW_CONTENT_BLOCKED';throw error;}
       if(result.status==='error'){const error=new Error(result.reason);error.code=result.errorCode;error.failureCategory=result.category;throw error;}
       const media=result.items[0];
       if(!media) throw new Error('Flow returned no visual.');
+      outputConfirmed=true;
       const saved=await saveVisual(media.url,media.kind,item.outputPath,item.projectId,media.el,item.prompt);
       report('Saved '+saved,{finished:true,success:true,submitted});
     } catch(e) {
-      report('Stopped: '+e.message,{finished:true,success:false,submitted,error:e.message,errorCode:e.code,failureCategory:e.failureCategory});
+      report('Stopped: '+e.message,{finished:true,success:false,submitted,outputConfirmed,error:e.message,errorCode:e.code,failureCategory:e.failureCategory});
     } finally {removeCursor();running=false;}
   }
 

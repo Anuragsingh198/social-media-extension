@@ -64,7 +64,7 @@ test('a staging upload error preserves the inflight task and reports the error',
   const h=workflowHarness(state);
   h.context.chrome.runtime.sendMessage=async()=>({ok:false,error:'Companion upload unavailable'});
   await assert.rejects(h.evaluate("ensureVisual('shot','image','prompt')"),/upload unavailable/);
-  assert.equal(state.video.shot.status,'inflight');assert.equal(h.calls.length,0);
+  assert.equal(state.video.shot.status,'inflight');assert.equal(state.video.shot.recoveryRequired,true);assert.ok(h.calls.every(call=>call[0]==='write'||call[0]==='log'));
 });
 test('uncertain official API audio is not submitted a second time',async()=>{
   const state=project();state.audio.chunk_001={status:'inflight'};state.attempts.chunk_001=2;

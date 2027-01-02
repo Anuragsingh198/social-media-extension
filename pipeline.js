@@ -230,7 +230,7 @@ async function runProjectLegacy() {
   let leaseId=null,heartbeat=null,closeLeaseChannel=null,handoffCheckpoint=false,checkpointSaved=false,released=false;
   try {
     health=await Companion.json('/v1/health');
-    if(!health.ffmpeg) throw new Error('Install ffmpeg and ffprobe, then restart the companion.');
+    if(!health.ffmpeg) throw new Error(health.mediaHealthError || 'Install ffmpeg and ffprobe, then restart the companion.');
     await selectState();
     if(currentState.cloudManaged) throw new Error('Use the updated Python companion to resume cloud-managed projects.');
     const lease=await Companion.post('/v1/access/lease',{id:currentState.id});
@@ -390,7 +390,7 @@ async function runProject() {
     health=await Companion.json('/v1/health');
     if(!health.backendWorkflows) return runProjectLegacy();
     if(busy) {await watchBackend();return;}
-    if(!health.ffmpeg) throw new Error('Install ffmpeg and ffprobe, then restart the companion.');
+    if(!health.ffmpeg) throw new Error(health.mediaHealthError || 'Install ffmpeg and ffprobe, then restart the companion.');
     await selectState();
     const worker=await chrome.runtime.sendMessage({type:'workflowExecutor'});
     if(!worker?.executor) throw new Error(worker?.error || 'Reload the extension to start its workflow worker.');

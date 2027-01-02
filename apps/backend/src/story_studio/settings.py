@@ -11,7 +11,7 @@ from .repository import stamp
 VOICE={'voiceId','voiceLabel','voiceSettings'}
 VISUAL={'ratio','visualMode','visualSeconds','clipSeconds','reuseCharacters'}
 OUTPUT={'burnSubtitles','musicVolume'}
-FIELDS=VOICE|VISUAL|OUTPUT|{'retryChecks'}
+FIELDS=VOICE|VISUAL|OUTPUT|{'retryChecks','writerPlatform'}
 
 
 def version(state):return sha(canonical(state.get('settings',{})))
@@ -19,6 +19,7 @@ def version(state):return sha(canonical(state.get('settings',{})))
 
 def locks(state):
     result={}
+    if state.get('operations',{}).get('story') in ('inflight','done'):result['writerPlatform']='The writer is fixed after story generation starts.'
     if state.get('audio'):
         result.update({key:'Voice is fixed after narration starts to preserve audio consistency.' for key in VOICE})
     if state.get('video') or state.get('visualPlans'):
@@ -41,7 +42,9 @@ def patch(service,project,data):
     for name,value in changes.items():
         if value==settings.get(name):continue
         if name in frozen:raise ServiceError(frozen[name],409)
-        if name in ('voiceId','voiceLabel'):
+        if name=='writerPlatform':
+            if value not in ('claude','chatgpt'):raise ServiceError('Choose Claude or ChatGPT for supported browser writing.')
+        elif name in ('voiceId','voiceLabel'):
             if not isinstance(value,str) or len(value)>300:raise ServiceError('Use a voice label or ID up to 300 characters.')
         elif name=='voiceSettings':
             if not isinstance(value,dict) or len(canonical(value))>8192 or redact(value)!=value:raise ServiceError('Use a voice settings object without credentials, up to 8 KiB.')

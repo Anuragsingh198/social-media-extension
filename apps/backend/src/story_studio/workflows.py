@@ -43,11 +43,11 @@ class Workflows:
             return {"status": "idle", "active": False}
         command = self.command(run.get("command"))
         syncing = bool(self.contexts.get(project, {}).get("syncing"))
-        return {"id": run["id"], "status": "cloud-sync" if syncing else run["status"], "active": run["status"] in ACTIVE or syncing,
+        return {"id": run["id"], "status": "cloud-sync" if syncing else "waiting-for-profile" if run.get("waiting") else run["status"], "active": run["status"] in ACTIVE or syncing,
             "stage": run["queue"][run["cursor"]] if run["cursor"] < len(run["queue"]) else {"kind": "render"},
             "executor": run["executor"], "error": run.get("error"),
-            "commandStatus": command.get("status") if command else None,
-            "message": command.get("message") if command else None,
+            "commandStatus": command.get("status") if command else None,"phase":command.get("phase") if command else None,
+            "message": run.get("waiting") or (command.get("message") if command else None), "waitingForProfile":bool(run.get("waiting")),
             "render": self.service.jobs.get(run.get("renderJob"), {})}
 
     def state(self, project):
@@ -131,6 +131,26 @@ class Workflows:
             raise ServiceError("Stale workflow command.", 409)
         return self.owned(run)
 
+    async def reassign(self,project,identity):
+        async with self.lock:
+            run=self.get(project)
+            if not run or run['status']!='running':raise ServiceError('Start or resume the project before choosing an unsubmitted stage.',409)
+            context=self.owned(run);command=self.command(run.get('command'))
+            if command and command['status']!='ready':raise ServiceError('Submitted work stays with its original profile until recovered. Stop and reconcile it first.',409)
+            stage=run['queue'][run['cursor']]
+            routing=self.service.profiles.routing(project)
+            if not routing.get('enabled'):raise ServiceError('Enable coordinated profiles first.',409)
+            required=self.service.profiles.requirements(stage,self.state(project))
+            old=dict(routing.get('preferred',{}));routing['preferred']={**old,**{p:identity for p in required}}
+            self.service.profiles.write(project,'assets/profile-routing.json',routing)
+            candidate,reason=self.service.profiles.candidate(project,stage,self.state(project),identity)
+            if candidate!=identity:
+                routing['preferred']=old;self.service.profiles.write(project,'assets/profile-routing.json',routing)
+                raise ServiceError(reason or 'This profile cannot safely execute the current stage.',409)
+            run['executor']=identity;context['session']=self.service.profiles.session(identity,project);run.pop('waiting',None);self.save(run)
+            self.service.profiles.event(project,action='manually-assigned',profile=identity,stage=stage)
+            return self.public(project)
+
     async def claim(self, project, executor, session):
         async with self.lock:
             run = self.get(project)
@@ -144,22 +164,40 @@ class Workflows:
             if not command or command["status"] != "ready" or run["status"] != "running":
                 return {"command": None, "status": run["status"]}
             command.update(status="claimed", heartbeat=time.time())
+            coordinated=self.service.profiles.routing(project).get('enabled',False)
+            if coordinated:
+                candidate,reason=self.service.profiles.candidate(project,command['stage'],self.state(project),executor)
+                if candidate!=executor:raise ServiceError(reason or 'This stage is assigned to another profile.',409)
+                self.service.profiles.event(project,action='claimed',profile=executor,stage=command['stage'],command=command['id'])
             self.save(run, command)  # Commit before delivering: a lost HTTP response is uncertain.
-            return {"command": {"id": command["id"], "stage": command["stage"]}, "lease": context["lease"], "status": run["status"]}
+            return {"command": {"id": command["id"], "stage": command["stage"]}, "lease": context["lease"], "status": run["status"],"coordinated":coordinated}
 
-    def heartbeat(self, project, executor, command_id, message=None):
+    def heartbeat(self, project, executor, command_id, message=None,phase=None):
         run = self.get(project)
         self.check_executor(run, executor, command_id)
         command = self.command(command_id)
         if not command or command["status"] != "claimed":
             raise ServiceError("This command is no longer active.", 409)
         command["heartbeat"] = time.time()
+        if phase in ("generating","downloading","uploading"):command["phase"]=phase
         if isinstance(message, str):
             command["message"] = message[:2000]
         self.save(run, command)
         return {"status": run["status"]}
 
-    async def complete(self, project, executor, command_id, ok, result, error):
+    def record_provider_failure(self,project,executor,command,error,error_code):
+        from .profiles import HOLDS
+        code=error_code if isinstance(error_code,str) else None
+        text=str(error or '').lower()
+        if not code and any(v in text for v in ('insufficient credits','not enough credits','out of credits')):code='FLOW_CREDITS'
+        if not code and any(v in text for v in ('rate limit','usage limit','too many requests','(429)')):code='RATE_LIMIT'
+        if not code and any(v in text for v in ('unusual activity','account restricted','account suspended')):code='ACCOUNT_RESTRICTED'
+        if not code and any(v in text for v in ('sign in','session expired','authentication expired')):code='AUTH_REQUIRED'
+        platform=({'audio':'elevenlabs','visuals':'flow'}.get(command['stage']['kind']) or self.state(project).get('settings',{}).get('writerPlatform','claude'))
+        if code in HOLDS:self.service.profiles.hold(project,executor,code,str(error),platform)
+        if self.service.profiles.row(executor):self.service.profiles.event(project,action='failed',profile=executor,stage=command['stage'],error=str(error),errorCode=code)
+
+    async def complete(self, project, executor, command_id, ok, result, error, error_code=None):
         async with self.lock:
             run = self.get(project)
             command = self.command(command_id)
@@ -169,6 +207,7 @@ class Workflows:
             self.check_executor(run, executor, command_id)
             if not command or command["status"] != "claimed":
                 raise ServiceError("Command was not claimed.", 409)
+            if not ok:self.record_provider_failure(project,executor,command,error,error_code)
             if run["status"] != "running":
                 command["status"] = "complete" if ok else "uncertain"
                 self.save(run, command)
@@ -182,7 +221,9 @@ class Workflows:
                     chunks = result.get("chunks") if isinstance(result, dict) else None
                     if not isinstance(chunks, list) or not chunks or len(chunks) > 10000 or len(set(chunks)) != len(chunks) or not all(valid_id(c) for c in chunks):
                         raise ServiceError("Invalid narration schedule.")
-                    run["queue"] = run["queue"][:2]+[{"kind": "audio", "item": c} for c in chunks]+[{"kind": "timeline"}]+[{"kind": "visuals", "item": c} for c in chunks]+[{"kind": "assembly"}]
+                    plans=[{"kind":"visual-plan","item":c} for c in chunks] if self.service.profiles.routing(project).get("enabled") else []
+                    run["queue"] = run["queue"][:2]+[{"kind": "audio", "item": c} for c in chunks]+[{"kind": "timeline"}]+plans+[{"kind": "visuals", "item": c} for c in chunks]+[{"kind": "assembly"}]
+                if self.service.profiles.row(executor):self.service.profiles.event(project,action='completed',profile=executor,stage=command['stage'],command=command_id)
                 command["status"] = "complete"
                 run["cursor"] += 1
                 run.pop("command", None)
@@ -270,8 +311,22 @@ class Workflows:
                     if run["cursor"] < len(run["queue"]):
                         if not command:
                             command = {"id": secrets.token_hex(16), "run": run["id"], "stage": run["queue"][run["cursor"]], "status": "ready"}
+                            if self.service.profiles.routing(project).get('enabled'):
+                                target,reason=self.service.profiles.candidate(project,command['stage'],self.state(project),run['executor'])
+                                if not target:
+                                    run['waiting']=reason;self.save(run);continue
+                                run.pop('waiting',None)
+                                run['executor']=target;context['session']=self.service.profiles.session(target,project)
+                                self.service.profiles.event(project,action='assigned',profile=target,stage=command['stage'],command=command['id'])
                             run["command"] = command["id"]
                             self.save(run, command)
+                        if command and command['status']=='ready' and self.service.profiles.routing(project).get('enabled'):
+                            target,reason=self.service.profiles.candidate(project,command['stage'],self.state(project),run['executor'])
+                            if not target:run['waiting']=reason;self.save(run);continue
+                            if target!=run['executor']:
+                                run['executor']=target;context['session']=self.service.profiles.session(target,project)
+                                self.service.profiles.event(project,action='reassigned-before-claim',profile=target,stage=command['stage'])
+                            run.pop('waiting',None);self.save(run)
                         continue
                     await self.render(run)
                 except Exception as error:

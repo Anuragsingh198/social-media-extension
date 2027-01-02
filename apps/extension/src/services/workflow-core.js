@@ -34,16 +34,32 @@ async function writer(prompt,task) {
     if(['story','scenes'].includes(task)) getState().operations[task]='pending';
     await boundary();
   }
-  if(getHealth().claudeApi) {
-    const result=await paidPost('/v1/claude',{prompt,project:getState().id,task});
-    if(!result.text) throw new Error('Claude returned no text.');
-    return result.text;
+  if(getHealth().claudeApi && (getState().settings.writerPlatform || 'claude')==='claude') {
+    try {
+      const result=await paidPost('/v1/claude',{prompt,project:getState().id,task});
+      if(!result.text) throw new Error('Claude returned no text.');
+      return result.text;
+    }catch(error){
+      if([400,401,403,429].includes(error.status)){
+        if(['story','scenes'].includes(task))getState().operations[task]='pending';
+        else if(task.startsWith('visuals_') && getState().visualPlans)delete getState().visualPlans[task.slice(8)];
+        await checkpoint('Writer request rejected before a response ('+error.status+'). Resume after resolving the provider condition.');
+      }
+      throw error;
+    }
   }
-  const tab=await siteTab('claude');
+  const tab=await siteTab(getState().settings.writerPlatform || 'claude');
   await chrome.scripting.executeScript({target:{tabId:tab.id},files:['assistant.js']});
-  const result=await browserTask(tab.id,{type:'studioRunText',site:'claude',task,prompt,projectId:getState().id});
+  const result=await browserTask(tab.id,{type:'studioRunText',site:getState().settings.writerPlatform || 'claude',task,prompt,projectId:getState().id});
   if(!result?.ok && getControl()!=='run' && ['story','scenes'].includes(task)) getState().operations[task]='pending';
-  if(!result?.ok) throw new Error(result?.error || 'Claude did not respond.');
+  if(!result?.ok){
+    if(result?.submitted===false){
+      if(['story','scenes'].includes(task))getState().operations[task]='pending';
+      else if(task.startsWith('visuals_') && getState().visualPlans)delete getState().visualPlans[task.slice(8)];
+      await checkpoint('Writer submission was not sent for '+task+'. Saved work is retained.');
+    }
+    throw new Error(result?.error || 'Writer did not respond.');
+  }
   return result.resultText;
 }
 async function operation(name,fn) {
@@ -165,7 +181,7 @@ async function timeline(plan) {
 async function recoverBrowserVisual(chunk,scenes,mode) {
   if(getHealth()?.claudeApi) return null;
   try {
-    const tab=await siteTab('claude');
+    const tab=await siteTab(getState().settings.writerPlatform || 'claude');
     await chrome.scripting.executeScript({target:{tabId:tab.id},files:['assistant.js']});
     const response=await chrome.tabs.sendMessage(tab.id,{type:'studioReadClaudeResponse'});
     if(!response?.text) return null;
@@ -186,7 +202,8 @@ async function visualPlanFor(chunk,scenes,plan) {
     return StudioVisuals.validate(saved,chunk,mode,scenes,getState().settings.visualSeconds || 6);
   }
   if(getState().visualPlans[chunk.id]==='inflight') {
-    const response=pathFor('assets/visuals-response.txt');
+    const specific=pathFor('assets/visuals_'+chunk.id+'-response.txt');
+    const response=await Companion.exists(specific)?specific:pathFor('assets/visuals-response.txt');
     if(await Companion.exists(response)) {
       const raw=await Companion.text(response);
       if(StudioVisuals.stoppedResponse(raw)) {
@@ -226,7 +243,7 @@ async function visualPlanFor(chunk,scenes,plan) {
   await Companion.write(pathFor('assets/visuals-response.txt'),'','text/plain');
   getState().visualPlans[chunk.id]='inflight';await checkpoint('Planning visuals for '+chunk.id+'.');
   let raw,result;
-  try {raw=await writer(finalPrompt,'visuals');}
+  try {raw=await writer(finalPrompt,'visuals_'+chunk.id);}
   catch(e) {
     if(getControl()!=='run') {
       delete getState().visualPlans[chunk.id];
@@ -248,7 +265,7 @@ async function visualPlanFor(chunk,scenes,plan) {
   try {result=StudioVisuals.validate(asJson(raw),chunk,mode,scenes,getState().settings.visualSeconds || 6,true);}
   catch(e) {
     await boundary();
-    raw=await writer(finalPrompt+'\n\nCorrect this validation error: '+e.message+'\nPrevious response:\n'+raw,'visuals');
+    raw=await writer(finalPrompt+'\n\nCorrect this validation error: '+e.message+'\nPrevious response:\n'+raw,'visuals_'+chunk.id);
     await Companion.write(pathFor('assets/visuals-response.txt'),raw);
     result=StudioVisuals.validate(asJson(raw),chunk,mode,scenes,getState().settings.visualSeconds || 6,true);
   }
@@ -371,7 +388,7 @@ async function generateVisuals(plan,tl,onlyChunk=null) {
             if(getState().visualReview)delete getState().visualReview[assetId];
           } catch(error){
             const failed=getState().video[assetId];
-            const canContinue=getHealth()?.promptRefinement && getState().settings.promptRefinement?.continueIndependent!==false && ['blocked','manual-review','rejected'].includes(failed?.status);
+            const canContinue=getHealth()?.promptRefinement && getState().settings.promptRefinement?.continueIndependent!==false && (['blocked','manual-review','rejected'].includes(failed?.status) || failed?.recoveryRequired);
             if(!canContinue)throw error;
             unresolvedSequences.add(sequence);
             const issue={id:assetId,scene:scene.id,sequence,reason:error.message,status:failed.status};missing.push(issue);
@@ -482,6 +499,12 @@ async function execute(stage) {
     await ensureAudio(chunk);return {};
   }
   if(stage.kind==='timeline') {await timeline(plan);return {};}
+  if(stage.kind==='visual-plan'){
+    const chunk=plan.chunks.find(c=>c.id===stage.item);
+    if(!chunk)throw new Error('Unknown visual planning chunk.');
+    const tl=JSON.parse(await Companion.text(pathFor('assets/timeline.json')));
+    await visualPlanFor(chunk,tl.scenes.filter(s=>s.chunkId===chunk.id),plan);return {};
+  }
   if(stage.kind==='visuals') {
     if(!plan.chunks.some(c=>c.id===stage.item)) throw new Error('Unknown visual chunk.');
     const tl=JSON.parse(await Companion.text(pathFor('assets/timeline.json')));
